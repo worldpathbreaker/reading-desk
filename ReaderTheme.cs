@@ -333,7 +333,11 @@ internal sealed class ReaderShelfPicker : ReaderButton
     private readonly IList<Book> books;
     private Book selectedBook;
     public bool DroppedDown { get { return menu.Visible; } }
+    public bool CanRestoreHidden { get; set; }
+    public bool HasWorkDirectory { get; set; }
     public event EventHandler SelectedBookChanged;
+    public event EventHandler FolderRequested;
+    public event EventHandler RestoreHiddenRequested;
 
     public Book SelectedBook
     {
@@ -371,17 +375,25 @@ internal sealed class ReaderShelfPicker : ReaderButton
         rows.LoadBooks(books, SelectedBook);
         int rowLimit = Math.Max(1, Math.Min(8, (screen.Height - 78) / rows.ItemHeight));
         int height = Math.Max(1, Math.Min(books.Count, rowLimit)) * rows.ItemHeight;
-        var content = new Panel { Size = new Size(width, height), BackColor = ReaderTheme.Paper };
+        var content = new Panel { Size = new Size(width, height + 42), BackColor = ReaderTheme.Paper };
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom, Height = 42, BackColor = ReaderTheme.Surface,
+            Padding = new Padding(3, 4, 0, 0), WrapContents = false
+        };
+        var chooseFolder = AddShelfAction(actions, "工作目录…", FolderRequested);
+        if (CanRestoreHidden) AddShelfAction(actions, "恢复已隐藏", RestoreHiddenRequested);
         content.Controls.Add(rows);
         if (books.Count == 0)
         {
             rows.Visible = false;
             content.Controls.Add(new Label
             {
-                Text = "暂无藏书，请先导入小说",
+                Text = HasWorkDirectory ? "把 EPUB 或 TXT 放入工作目录" : "先设置工作目录，再导入小说",
                 Dock = DockStyle.Fill, ForeColor = ReaderTheme.Muted, TextAlign = ContentAlignment.MiddleCenter
             });
         }
+        content.Controls.Add(actions);
         rows.MouseUp += delegate(object _, MouseEventArgs args)
         {
             int index = rows.IndexFromPoint(args.Location);
@@ -399,6 +411,7 @@ internal sealed class ReaderShelfPicker : ReaderButton
         if (!menu.Visible) return;
         ReaderStyle = ReaderButtonStyle.HeaderSelected;
         if (books.Count > 0) rows.Focus();
+        else chooseFolder.Focus();
     }
 
     private void SelectFromShelf(Book book)
@@ -406,6 +419,19 @@ internal sealed class ReaderShelfPicker : ReaderButton
         menu.Close();
         Focus();
         if (book != null) SelectedBook = book;
+    }
+
+    private ReaderButton AddShelfAction(FlowLayoutPanel actions, string label, EventHandler action)
+    {
+        var button = new ReaderButton { Text = label, Font = ReaderTheme.Interface, BackColor = actions.BackColor };
+        button.Width = button.GetPreferredSize(Size.Empty).Width;
+        button.Click += delegate
+        {
+            menu.Close();
+            if (action != null) action(this, EventArgs.Empty);
+        };
+        actions.Controls.Add(button);
+        return button;
     }
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
@@ -478,6 +504,65 @@ internal sealed class ReaderBookList : ListBox
         TextRenderer.DrawText(args.Graphics, format, ReaderTheme.Interface,
             new Rectangle(row.Right - 57, row.Top, 45, row.Height), ReaderTheme.Muted, flags | TextFormatFlags.Right);
         args.DrawFocusRectangle();
+    }
+}
+
+internal sealed class ReaderDirectoryDialog : Form
+{
+    public ReaderDirectoryDialog(string previous, string next)
+    {
+        Text = "切换工作目录";
+        ClientSize = new Size(510, 290);
+        StartPosition = FormStartPosition.CenterParent;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ShowInTaskbar = MinimizeBox = MaximizeBox = false;
+        Font = ReaderTheme.Interface;
+        BackColor = ReaderTheme.Surface;
+
+        AddText("要把旧目录里的小说复制过去吗？", 20, 14, 470, 32, ReaderTheme.Display, ReaderTheme.Ink);
+        AddPath("当前目录", previous, 59);
+        AddPath("新目录", next, 92);
+        AddText("复制并切换会复制当前目录中的所有 EPUB 和 TXT，并保留已有阅读进度。",
+            20, 135, 470, 36, ReaderTheme.Interface, ReaderTheme.Ink);
+        AddText("直接切换只显示新目录的书籍。旧目录的书会离开当前书架，切回后可继续阅读。",
+            20, 179, 470, 42, ReaderTheme.Interface, ReaderTheme.Muted);
+        var cancel = AddAction("取消", 202, 70, DialogResult.Cancel, ReaderButtonStyle.Plain);
+        AddAction("直接切换", 280, 92, DialogResult.No, ReaderButtonStyle.Outline);
+        AddAction("复制并切换", 380, 110, DialogResult.Yes, ReaderButtonStyle.Accent);
+        CancelButton = cancel;
+        Shown += delegate { cancel.Focus(); };
+    }
+
+    private void AddPath(string label, string path, int top)
+    {
+        AddText(label, 20, top, 74, 25, ReaderTheme.Strong, ReaderTheme.Muted);
+        Controls.Add(new TextBox
+        {
+            Text = path, ReadOnly = true, TabStop = false, BorderStyle = BorderStyle.None, BackColor = ReaderTheme.Side,
+            ForeColor = ReaderTheme.Ink, AccessibleName = label, Bounds = new Rectangle(98, top + 4, 392, 22)
+        });
+    }
+
+    private void AddText(string content, int x, int y, int width, int height, Font font, Color ink)
+    {
+        Controls.Add(new Label
+        {
+            Text = content, Font = font, ForeColor = ink, Bounds = new Rectangle(x, y, width, height),
+            TextAlign = ContentAlignment.MiddleLeft
+        });
+    }
+
+    private ReaderButton AddAction(string label, int left, int width, DialogResult result, ReaderButtonStyle style)
+    {
+        var button = new ReaderButton
+        {
+            Text = label, DialogResult = result, BackColor = BackColor, ReaderStyle = style,
+            Bounds = new Rectangle(left, 236, width, 34)
+        };
+        Controls.Add(button);
+        return button;
     }
 }
 

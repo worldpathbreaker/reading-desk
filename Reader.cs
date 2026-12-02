@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -33,6 +34,7 @@ public sealed class ReaderState
     public int LocalFontSize { get; set; }
     public bool LocalTab { get; set; }
     public string SelectedBook { get; set; }
+    public string LibraryDirectory { get; set; }
     public List<Book> Library { get; set; }
 
     public ReaderState()
@@ -180,7 +182,9 @@ internal sealed class ReaderWindow : Form
     private const int LineScroll = 0x00B6;
     private const int VerticalScrollMessage = 0x0115;
     private static readonly string StateFile = Path.Combine(Program.Data, "settings.xml");
-    private static readonly string LibraryFolder = Path.Combine(Program.Data, "books");
+    private static readonly string DefaultLibraryFolder = Path.Combine(Program.Data, "books");
+    private string LibraryFolder { get { return state.LibraryDirectory ?? DefaultLibraryFolder; } }
+    private bool HasWorkDirectory { get { return !string.IsNullOrWhiteSpace(state.LibraryDirectory); } }
     private static readonly XmlSerializer Serializer = new XmlSerializer(typeof(ReaderState));
     private static readonly Color PaperColor = ReaderTheme.Paper;
     private static readonly Color InkColor = ReaderTheme.Ink;
@@ -198,6 +202,7 @@ internal sealed class ReaderWindow : Form
     private readonly Label onlineStatusTitle = new Label();
     private readonly Label onlineStatus = new Label();
     private readonly ReaderShelfPicker shelf;
+    private readonly List<Book> shelfBooks = new List<Book>();
     private readonly Panel readingArea = new Panel();
     private readonly Panel contentsPanel = new Panel();
     private readonly TreeView contentsTree = new TreeView();
@@ -211,11 +216,14 @@ internal sealed class ReaderWindow : Form
     private readonly ReaderButton import = new ReaderButton();
     private readonly ReaderButton emptyImport = new ReaderButton();
     private readonly Panel emptyState = new Panel();
+    private readonly Label emptyTitle = new Label();
+    private readonly Label emptyDescription = new Label();
     private readonly Panel pageProgress = new Panel();
     private readonly ContextMenuStrip fontMenu = new ReaderPopup();
     private readonly System.Windows.Forms.Timer saveTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer hoverTimer = new System.Windows.Forms.Timer();
     private readonly System.Windows.Forms.Timer fontResizeTimer = new System.Windows.Forms.Timer();
+    private readonly System.Windows.Forms.Timer shelfTimer = new System.Windows.Forms.Timer();
     private readonly ContextMenuStrip windowOptions = new ReaderPopup();
     private ReadingEye readingEye;
     private ReadingSizeGrip[] readingGrips;
@@ -237,6 +245,7 @@ internal sealed class ReaderWindow : Form
     private bool changingBook;
     private bool changingChapter;
     private bool loadingBook;
+    private bool scanningShelf;
     private bool pointerEntered;
     private bool windowMoving;
     private bool showingFileDialog;
@@ -261,7 +270,12 @@ internal sealed class ReaderWindow : Form
     public ReaderWindow()
     {
         state = LoadState();
-        shelf = new ReaderShelfPicker(state.Library);
+        foreach (Book book in state.Library.Where(book => book.Folder == null))
+        {
+            book.Folder = LibraryFolder;
+            book.ManagedCopy = true;
+        }
+        shelf = new ReaderShelfPicker(shelfBooks);
         Text = "阅读桌面";
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = ReaderTheme.Interface;
@@ -293,11 +307,15 @@ internal sealed class ReaderWindow : Form
         BuildOnline();
         BuildLocal();
         SelectView(state.LocalTab, false);
-        Shown += delegate
+        Shown += async delegate
         {
             if (!localSelected) InitializeOnline();
-            else if (shelf.SelectedBook != null) OpenSelectedBook();
+            await SyncShelf();
+            if (localSelected && activeBook == null && shelf.SelectedBook != null) OpenSelectedBook();
+            if (!IsDisposed) shelfTimer.Start();
         };
+        shelfTimer.Interval = 2500;
+        shelfTimer.Tick += async delegate { await SyncShelf(); };
         saveTimer.Interval = 1500;
         saveTimer.Tick += delegate { saveTimer.Stop(); SaveQuietly(); };
         hoverTimer.Interval = 110;
@@ -1037,7 +1055,11 @@ internal sealed class ReaderWindow : Form
             if (!compact) y += 69;
             title.SetBounds(center - width / 2, y, width, 38);
             detail.SetBounds(center - width / 2, y + 42, width, 38);
-            if (action != null) action.SetBounds(center - 57, y + 85, 114, 34);
+            if (action != null)
+            {
+                int actionWidth = Math.Min(width, Math.Max(114, action.GetPreferredSize(Size.Empty).Width));
+                action.SetBounds(center - actionWidth / 2, y + 85, actionWidth, 34);
+            }
         };
     }
 
@@ -1186,9 +1208,9 @@ internal sealed class ReaderWindow : Form
             shelfGroup.SetBounds(margin, 6, shelfWidth, height);
             shelf.SetBounds(4, 3, Math.Max(1, shelfWidth - shelfInset), height - 6);
         };
-        shelf.SelectedBook = state.Library.Find(book => book.File == state.SelectedBook) ??
-            (state.Library.Count > 0 ? state.Library[0] : null);
         shelf.SelectedBookChanged += delegate { if (!changingBook) OpenSelectedBook(); };
+        shelf.FolderRequested += ChooseLibraryDirectory;
+        shelf.RestoreHiddenRequested += RestoreHiddenBooks;
 
         var footer = new ReaderBar { Dock = DockStyle.Bottom, Height = 52, BackColor = ReaderTheme.Surface, RuleAtTop = true, Visible = false };
         localFooter = footer;
@@ -1252,10 +1274,13 @@ internal sealed class ReaderWindow : Form
         paper.Controls.Add(text);
         LayoutPaper();
         emptyState.Dock = DockStyle.Fill;
-        ConfigureButton(emptyImport, "导入小说", ReaderGlyph.Plus, ReaderButtonStyle.Accent, ReaderTheme.Paper);
-        emptyImport.Click += ImportBook;
-        BuildCenteredState(emptyState, new Label { Text = "书架还是空的" },
-            new Label { Text = "导入 EPUB 或 TXT，即可离线阅读。" }, emptyImport);
+        emptyImport.Click += delegate(object sender, EventArgs args)
+        {
+            if (HasWorkDirectory) ImportBook(sender, args);
+            else ChooseLibraryDirectory(sender, args);
+        };
+        BuildCenteredState(emptyState, emptyTitle, emptyDescription, emptyImport);
+        UpdateWorkDirectoryControls();
 
         contentsPanel.BackColor = ReaderTheme.Side;
         contentsPanel.Padding = new Padding(13, 12, 13, 11);
@@ -1515,9 +1540,248 @@ internal sealed class ReaderWindow : Form
         SaveQuietly();
     }
 
-    private async void ImportBook(object sender, EventArgs args)
+    private static bool SamePath(string first, string second)
+    {
+        return string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsBookFile(string path)
+    {
+        string extension = Path.GetExtension(path);
+        return SamePath(extension, ".txt") || SamePath(extension, ".epub");
+    }
+
+    private async Task SyncShelf()
+    {
+        if (!HasWorkDirectory || scanningShelf || loadingBook || showingFileDialog || shelf.DroppedDown || IsDisposed) return;
+        string folder = LibraryFolder;
+        scanningShelf = true;
+        try
+        {
+            string[] files = await Task.Run(delegate
+            {
+                return Directory.GetFiles(folder).Where(IsBookFile).Select(Path.GetFileName)
+                    .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+            });
+            if (IsDisposed || loadingBook || showingFileDialog || shelf.DroppedDown ||
+                !SamePath(folder, LibraryFolder)) return;
+
+            var known = new Dictionary<string, Book>(StringComparer.OrdinalIgnoreCase);
+            var visible = new List<Book>();
+            var filenames = new HashSet<string>(files, StringComparer.OrdinalIgnoreCase);
+            foreach (Book book in state.Library)
+            {
+                if (!SamePath(book.Folder, folder)) continue;
+                if (!string.IsNullOrEmpty(book.File) && (book.ManagedCopy || !known.ContainsKey(book.File)))
+                    known[book.File] = book;
+                if (book.ManagedCopy && !book.Hidden && filenames.Contains(book.File)) visible.Add(book);
+            }
+
+            bool added = false;
+            foreach (string file in files)
+            {
+                Book book;
+                if (!known.TryGetValue(file, out book))
+                {
+                    book = new Book { File = file, Folder = folder, Name = Path.GetFileNameWithoutExtension(file) };
+                    state.Library.Add(book);
+                    known.Add(file, book);
+                    added = true;
+                }
+                if (!book.ManagedCopy && !book.Hidden) visible.Add(book);
+            }
+            shelf.CanRestoreHidden = known.Values.Any(book => book.Hidden);
+            if (added) SaveQuietly();
+            if (visible.SequenceEqual(shelfBooks)) return;
+            shelfBooks.Clear();
+            shelfBooks.AddRange(visible);
+            Book selection = activeBook != null ? visible.Find(book => book == activeBook) :
+                visible.Find(book => SamePath(book.File, state.SelectedBook)) ?? visible.FirstOrDefault();
+            SelectShelfBook(selection);
+            if (localSelected && activeBook == null && selection != null) OpenSelectedBook();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        finally { scanningShelf = false; }
+    }
+
+    private async void ChooseLibraryDirectory(object sender, EventArgs args)
     {
         if (loadingBook) return;
+        using (var dialog = new FolderBrowserDialog
+        {
+            Description = "选择本地阅读的工作目录。目录里的 EPUB 和 TXT 会自动加入书架。",
+            SelectedPath = Directory.Exists(LibraryFolder) ? LibraryFolder :
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            ShowNewFolderButton = true
+        })
+        {
+            showingFileDialog = true;
+            DialogResult result;
+            try { result = dialog.ShowDialog(this); }
+            finally { showingFileDialog = false; pointerEntered = false; }
+            if (result != DialogResult.OK) return;
+            string folder = NormalizeLibraryPath(dialog.SelectedPath);
+            bool copyBooks = false;
+            if (!SamePath(LibraryFolder, folder) && (HasWorkDirectory || state.Library.Any(book => SamePath(book.Folder, LibraryFolder))))
+            {
+                using (var confirm = new ReaderDirectoryDialog(LibraryFolder, folder))
+                {
+                    DialogResult choice = confirm.ShowDialog(this);
+                    if (choice != DialogResult.Yes && choice != DialogResult.No) return;
+                    copyBooks = choice == DialogResult.Yes;
+                }
+            }
+            try { await ChangeLibraryDirectory(folder, copyBooks); }
+            catch (IOException error) { MessageBox.Show(this, error.Message, "无法更换书架目录"); }
+            catch (UnauthorizedAccessException error) { MessageBox.Show(this, error.Message, "无法更换书架目录"); }
+        }
+    }
+
+    private static string NormalizeLibraryPath(string path)
+    {
+        string folder = Path.GetFullPath(path);
+        string driveRoot = Path.GetPathRoot(folder);
+        return SamePath(folder, driveRoot) ? folder : folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
+
+    private async Task ChangeLibraryDirectory(string path, bool copyBooks)
+    {
+        string folder = NormalizeLibraryPath(path);
+        string previous = LibraryFolder;
+        bool sameDirectory = SamePath(previous, folder);
+        if (sameDirectory && HasWorkDirectory) { await SyncShelf(); return; }
+
+        var copied = new List<string>();
+        var names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        SetLoading(true);
+        try
+        {
+            await Task.Run(delegate
+            {
+                Directory.CreateDirectory(folder);
+                if (copyBooks && !sameDirectory)
+                    foreach (string source in Directory.GetFiles(previous).Where(IsBookFile))
+                        names.Add(Path.GetFileName(source), CopyToLibrary(source, folder, copied));
+                Directory.GetFiles(folder);
+            });
+            if (IsDisposed)
+            {
+                foreach (string copy in copied) DiscardImportCopy(copy);
+                return;
+            }
+            SaveProgress();
+            string previousSetting = state.LibraryDirectory;
+            string previousSelection = state.SelectedBook;
+            var added = new List<Book>();
+            var oldBooks = state.Library.Where(book => SamePath(book.Folder, previous)).ToLookup(book => book.File, StringComparer.OrdinalIgnoreCase);
+            var existing = new HashSet<string>(state.Library.Where(book => SamePath(book.Folder, folder))
+                .Select(book => book.File), StringComparer.OrdinalIgnoreCase);
+            var newFiles = new HashSet<string>(copied.Select(Path.GetFileName), StringComparer.OrdinalIgnoreCase);
+            foreach (var name in names)
+            {
+                Book old = oldBooks[name.Key].OrderByDescending(book => book.ManagedCopy).FirstOrDefault();
+                if (old == null || !existing.Add(name.Value)) continue;
+                added.Add(new Book
+                {
+                    Name = old.ManagedCopy ? old.Name : Path.GetFileNameWithoutExtension(name.Value),
+                    Folder = folder, File = name.Value, ManagedCopy = old.ManagedCopy && newFiles.Contains(name.Value), Hidden = old.Hidden,
+                    Chapter = old.Chapter, Offset = old.Offset
+                });
+            }
+            state.Library.AddRange(added);
+            state.LibraryDirectory = folder;
+            string selectedCopy;
+            if (!sameDirectory)
+                state.SelectedBook = previousSelection != null && names.TryGetValue(previousSelection, out selectedCopy) ? selectedCopy : null;
+            try { SaveState(); }
+            catch
+            {
+                state.LibraryDirectory = previousSetting;
+                state.SelectedBook = previousSelection;
+                state.Library.RemoveRange(state.Library.Count - added.Count, added.Count);
+                throw;
+            }
+
+        }
+        catch
+        {
+            foreach (string copy in copied) DiscardImportCopy(copy);
+            throw;
+        }
+        finally { if (!IsDisposed) SetLoading(false); }
+        if (!sameDirectory)
+        {
+            if (activeBook != null) ClearCurrentBook();
+            shelfBooks.Clear();
+            shelf.CanRestoreHidden = false;
+            SelectShelfBook(null);
+        }
+        await SyncShelf();
+    }
+
+    private static string CopyToLibrary(string source, string folder, List<string> copied)
+    {
+        string filename = Path.GetFileName(source);
+        string basename = Path.GetFileNameWithoutExtension(filename);
+        string extension = Path.GetExtension(filename);
+        for (int suffix = 1; ; suffix++)
+        {
+            string name = suffix == 1 ? filename : basename + " (" + suffix + ")" + extension;
+            string target = Path.Combine(folder, name);
+            if (File.Exists(target))
+            {
+                if (SameBookContents(source, target)) return name;
+                continue;
+            }
+            if (Directory.Exists(target)) continue;
+            string temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var input = File.OpenRead(source))
+                using (var output = new FileStream(temporary, FileMode.CreateNew))
+                    input.CopyTo(output);
+                File.Move(temporary, target);
+                copied.Add(target);
+                return name;
+            }
+            finally { DiscardImportCopy(temporary); }
+        }
+    }
+
+    private static bool SameBookContents(string first, string second)
+    {
+        if (new FileInfo(first).Length != new FileInfo(second).Length) return false;
+        using (var hash = SHA256.Create())
+        using (var left = File.OpenRead(first))
+        using (var right = File.OpenRead(second))
+            return hash.ComputeHash(left).SequenceEqual(hash.ComputeHash(right));
+    }
+
+    private async void RestoreHiddenBooks(object sender, EventArgs args)
+    {
+        if (loadingBook) return;
+        var hidden = state.Library.Where(book => book.Hidden && SamePath(book.Folder, LibraryFolder)).ToList();
+        foreach (Book book in hidden) book.Hidden = false;
+        try { SaveState(); }
+        catch (IOException error)
+        {
+            foreach (Book book in hidden) book.Hidden = true;
+            MessageBox.Show(this, error.Message, "无法恢复已隐藏小说");
+            return;
+        }
+        catch (UnauthorizedAccessException error)
+        {
+            foreach (Book book in hidden) book.Hidden = true;
+            MessageBox.Show(this, error.Message, "无法恢复已隐藏小说");
+            return;
+        }
+        await SyncShelf();
+    }
+
+    private async void ImportBook(object sender, EventArgs args)
+    {
+        if (loadingBook || !HasWorkDirectory) return;
         string source;
         using (var dialog = new OpenFileDialog { Title = "导入本地小说", Filter = "小说文件 (*.txt;*.epub)|*.txt;*.epub", CheckFileExists = true })
         {
@@ -1534,39 +1798,52 @@ internal sealed class ReaderWindow : Form
 
     private async Task ImportFile(string source)
     {
-        string extension = Path.GetExtension(source).ToLowerInvariant();
-        if (extension != ".txt" && extension != ".epub")
+        if (!HasWorkDirectory)
+            throw new InvalidOperationException("请先设置本地阅读的工作目录。");
+        if (!IsBookFile(source))
             throw new InvalidDataException("请选择 TXT 或 EPUB 文件。");
-        string name = Guid.NewGuid().ToString("N") + extension;
-        string target = Path.Combine(LibraryFolder, name);
+        source = Path.GetFullPath(source);
+        string folder = LibraryFolder;
+        bool inFolder = SamePath(Path.GetDirectoryName(source), folder);
+        string name = inFolder ? Path.GetFileName(source) : Guid.NewGuid().ToString("N") + Path.GetExtension(source);
+        string target = Path.Combine(folder, name);
         LoadedBook pending = null;
         SetLoading(true);
         try
         {
             pending = await Task.Run(delegate
             {
-                Directory.CreateDirectory(LibraryFolder);
+                Directory.CreateDirectory(folder);
                 try
                 {
-                    File.Copy(source, target);
+                    if (!inFolder) File.Copy(source, target);
                     return Books.Load(target);
                 }
-                catch { DiscardImportCopy(target); throw; }
+                catch { if (!inFolder) DiscardImportCopy(target); throw; }
             });
-            if (IsDisposed) { DiscardImportCopy(target); return; }
+            if (IsDisposed) { if (!inFolder) DiscardImportCopy(target); return; }
             SaveProgress();
-            var book = new Book { Name = Path.GetFileNameWithoutExtension(source), File = name };
+            var book = inFolder ? state.Library.Find(entry => SamePath(entry.File, name) && SamePath(entry.Folder, folder)) : null;
+            bool added = book == null;
+            if (added)
+            {
+                book = new Book { Name = Path.GetFileNameWithoutExtension(source), File = name, Folder = folder, ManagedCopy = !inFolder };
+                state.Library.Add(book);
+            }
+            bool wasHidden = book.Hidden;
             string previousSelection = state.SelectedBook;
-            state.Library.Add(book);
+            book.Hidden = false;
             state.SelectedBook = book.File;
             try { SaveState(); }
             catch
             {
-                state.Library.Remove(book);
+                if (added) state.Library.Remove(book);
+                book.Hidden = wasHidden;
                 state.SelectedBook = previousSelection;
-                DiscardImportCopy(target);
+                if (!inFolder) DiscardImportCopy(target);
                 throw;
             }
+            if (!shelfBooks.Contains(book)) shelfBooks.Add(book);
             SelectShelfBook(book);
             DisplayBook(book, pending);
         }
@@ -1584,13 +1861,13 @@ internal sealed class ReaderWindow : Form
         catch (UnauthorizedAccessException) { }
     }
 
-    private static string LibraryCopyPath(Book book)
+    private string LibraryCopyPath(Book book)
     {
         string file = book.File;
         if (string.IsNullOrWhiteSpace(file) || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             file != file.TrimEnd(' ', '.') || Path.GetFileName(file) != file)
             throw new InvalidDataException("书架中的文件名无效。");
-        return Path.Combine(LibraryFolder, file);
+        return Path.Combine(book.Folder ?? LibraryFolder, file);
     }
 
     private void SelectShelfBook(Book book)
@@ -1598,6 +1875,22 @@ internal sealed class ReaderWindow : Form
         changingBook = true;
         try { shelf.SelectedBook = book; }
         finally { changingBook = false; }
+    }
+
+    private void ClearCurrentBook()
+    {
+        if (readingOnly) SetReadingOnly(false);
+        if (contentsOpen) SetContentsOpen(false);
+        activeChapter = -1;
+        activeBook = null;
+        loadedBook.Dispose();
+        loadedBook = null;
+        localFooter.Hide();
+        contentsTree.Nodes.Clear();
+        contentsNodes.Clear();
+        text.Clear();
+        LayoutContents();
+        ApplyAppearance();
     }
 
     private async void OpenSelectedBook()
@@ -1629,8 +1922,22 @@ internal sealed class ReaderWindow : Form
     private void SetLoading(bool loading)
     {
         loadingBook = loading;
-        shelf.Enabled = import.Enabled = emptyImport.Enabled = !loading;
+        UpdateWorkDirectoryControls();
         UseWaitCursor = loading;
+    }
+
+    private void UpdateWorkDirectoryControls()
+    {
+        bool configured = HasWorkDirectory;
+        shelf.HasWorkDirectory = configured;
+        shelf.Enabled = emptyImport.Enabled = !loadingBook;
+        import.Enabled = configured && !loadingBook;
+        emptyTitle.Text = configured ? "书架还是空的" : "设置本地工作目录";
+        emptyDescription.Text = configured ? "导入 EPUB 或 TXT，也可以直接把书放进工作目录。" :
+            "本地小说和导入副本都放在这里，目录里的书会自动加入书架。";
+        ConfigureButton(emptyImport, configured ? "导入小说" : "设置工作目录",
+            configured ? ReaderGlyph.Plus : ReaderGlyph.Settings, ReaderButtonStyle.Accent, ReaderTheme.Paper);
+        emptyState.PerformLayout();
     }
 
     private void DisplayBook(Book book, LoadedBook loaded)
@@ -1933,6 +2240,8 @@ internal sealed class ReaderWindow : Form
         SaveQuietly();
         readingOnly = false;
         saveTimer.Dispose();
+        shelfTimer.Stop();
+        shelfTimer.Dispose();
         hoverTimer.Dispose();
         windowOptions.Dispose();
         hints.Dispose();

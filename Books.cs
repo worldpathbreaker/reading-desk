@@ -12,10 +12,13 @@ public sealed class Book
 {
     public string Name { get; set; }
     public string File { get; set; }
+    public string Folder { get; set; }
+    public bool ManagedCopy { get; set; }
+    public bool Hidden { get; set; }
     public int Chapter { get; set; }
     public int Offset { get; set; }
 
-    public override string ToString() { return Name; }
+    public override string ToString() { return Name ?? File ?? "未命名小说"; }
 }
 
 internal sealed class Chapter
