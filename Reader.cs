@@ -204,7 +204,7 @@ internal sealed class ReaderWindow : Form
     private readonly ReaderButton contentsButton = new ReaderButton();
     private readonly Label chapterStatus = new Label();
     private readonly List<TreeNode> contentsNodes = new List<TreeNode>();
-    private readonly RichTextBox text = new RichTextBox();
+    private readonly ReadingTextBox text = new ReadingTextBox();
     private readonly Panel paper = new ReadingPaper();
     private readonly ReaderButton previous = new ReaderButton();
     private readonly ReaderButton next = new ReaderButton();
@@ -253,8 +253,10 @@ internal sealed class ReaderWindow : Form
     private double readingProgress;
     private FormWindowState lastVisibleState = FormWindowState.Normal;
     private Book activeBook;
-    private List<Chapter> chapters;
+    private LoadedBook loadedBook;
     private int activeChapter = -1;
+    private int chapterWindowStart;
+    private int chapterWindowEnd;
 
     public ReaderWindow()
     {
@@ -819,7 +821,12 @@ internal sealed class ReaderWindow : Form
             if (lines == -1)
                 TurnPage(args.Delta > 0 ? -1 : 1);
             else
+            {
+                int before = CurrentOffset();
                 SendMessage(text.Handle, LineScroll, IntPtr.Zero, (IntPtr)(-args.Delta * lines / 120));
+                if (lines > 0 && Math.Abs(args.Delta) >= 120 && CurrentOffset() == before)
+                    TurnChapterWindow(args.Delta > 0 ? -1 : 1);
+            }
             return;
         }
         ForwardWebMouse("mouseWheel", ((Control)sender).PointToScreen(args.Location), MouseButtons.None, forwardedButton, delta: -args.Delta);
@@ -1238,6 +1245,8 @@ internal sealed class ReaderWindow : Form
                 saveTimer.Start();
             }
         };
+        text.WheelPosition = CurrentOffset;
+        text.WheelAtEdge = direction => TurnChapterWindow(direction);
         paper.Dock = DockStyle.Fill;
         paper.Resize += delegate { LayoutPaper(); };
         paper.Controls.Add(text);
@@ -1499,7 +1508,8 @@ internal sealed class ReaderWindow : Form
         if (entry.Chapter < 0) { node.Toggle(); return; }
         if (!paper.Visible) SetContentsOpen(false);
         text.Focus();
-        if (activeChapter == entry.Chapter) ScrollToOffset(entry.Offset);
+        if (activeChapter == entry.Chapter && entry.Offset >= chapterWindowStart &&
+            (chapterWindowEnd == 0 || entry.Offset < chapterWindowEnd)) ScrollToOffset(entry.Offset);
         else ShowChapter(entry.Chapter, entry.Offset);
         UpdatePageControls();
         SaveQuietly();
@@ -1529,10 +1539,11 @@ internal sealed class ReaderWindow : Form
             throw new InvalidDataException("请选择 TXT 或 EPUB 文件。");
         string name = Guid.NewGuid().ToString("N") + extension;
         string target = Path.Combine(LibraryFolder, name);
+        LoadedBook pending = null;
         SetLoading(true);
         try
         {
-            var loaded = await Task.Run(delegate
+            pending = await Task.Run(delegate
             {
                 Directory.CreateDirectory(LibraryFolder);
                 try
@@ -1557,9 +1568,13 @@ internal sealed class ReaderWindow : Form
                 throw;
             }
             SelectShelfBook(book);
-            DisplayBook(book, loaded);
+            DisplayBook(book, pending);
         }
-        finally { if (!IsDisposed) SetLoading(false); }
+        finally
+        {
+            if (pending != null && pending != loadedBook) pending.Dispose();
+            if (!IsDisposed) SetLoading(false);
+        }
     }
 
     private static void DiscardImportCopy(string path)
@@ -1591,11 +1606,12 @@ internal sealed class ReaderWindow : Form
         if (loadingBook || book == null || book == activeBook) return;
         SetLoading(true);
         SaveProgress();
+        LoadedBook pending = null;
         try
         {
             string path = LibraryCopyPath(book);
-            var loaded = await Task.Run(() => Books.Load(path));
-            if (!IsDisposed) { DisplayBook(book, loaded); SaveQuietly(); }
+            pending = await Task.Run(() => Books.Load(path));
+            if (!IsDisposed) { DisplayBook(book, pending); SaveQuietly(); }
         }
         catch (Exception error)
         {
@@ -1603,7 +1619,11 @@ internal sealed class ReaderWindow : Form
             SelectShelfBook(activeBook);
             MessageBox.Show(this, error.Message, "打不开小说");
         }
-        finally { if (!IsDisposed) SetLoading(false); }
+        finally
+        {
+            if (pending != null && pending != loadedBook) pending.Dispose();
+            if (!IsDisposed) SetLoading(false);
+        }
     }
 
     private void SetLoading(bool loading)
@@ -1615,10 +1635,13 @@ internal sealed class ReaderWindow : Form
 
     private void DisplayBook(Book book, LoadedBook loaded)
     {
+        int index = Math.Max(0, Math.Min(book.Chapter, loaded.Chapters.Count - 1));
+        ChapterWindow window = loaded.ReadWindow(index, book.Offset);
+        if (loadedBook != null) loadedBook.Dispose();
         activeChapter = -1;
         resizeOffset = null;
         activeBook = book;
-        chapters = loaded.Chapters;
+        loadedBook = loaded;
         state.SelectedBook = book.File;
         localFooter.Visible = !readingOnly;
         LayoutContents();
@@ -1626,7 +1649,7 @@ internal sealed class ReaderWindow : Form
         BuildContents(loaded.Contents);
         if (contentsOpen && !paper.Visible) SetContentsOpen(false);
         if (localSelected) FocusLocalReading();
-        ShowChapter(Math.Max(0, Math.Min(book.Chapter, chapters.Count - 1)), book.Offset);
+        RenderChapter(index, book.Offset, window, false);
     }
 
     private void BuildContents(List<ContentsEntry> entries)
@@ -1673,26 +1696,41 @@ internal sealed class ReaderWindow : Form
 
     private void ShowChapter(int index, int offset)
     {
+        ShowChapterWindow(index, offset, offset == int.MaxValue);
+    }
+
+    private void ShowChapterWindow(int index, int offset, bool endOfWindow)
+    {
+        try { RenderChapter(index, offset, loadedBook.ReadWindow(index, offset), endOfWindow); }
+        catch (IOException error) { MessageBox.Show(this, error.Message, "无法读取章节"); }
+    }
+
+    private void RenderChapter(int index, int offset, ChapterWindow window, bool endOfWindow)
+    {
         changingChapter = true;
-        activeChapter = index;
-        var chapter = chapters[index];
-        text.Rtf = EpubLayout.WithTypography(chapter, ReaderFont.Resolve(state.LocalFont).Family, LocalFontSize);
-        text.SelectAll();
-        text.SelectionColor = CurrentInk;
-        text.Select(0, 0);
-        if (readingOnly) ApplyReadingScrollBar();
-        if (offset == int.MaxValue)
-            SendMessage(text.Handle, VerticalScrollMessage, (IntPtr)7, IntPtr.Zero);
-        else
-            ScrollToOffset(offset);
-        changingChapter = false;
+        try
+        {
+            text.Rtf = EpubLayout.WithTypography(window.Chapter, ReaderFont.Resolve(state.LocalFont).Family, LocalFontSize);
+            activeChapter = index;
+            chapterWindowStart = window.Start;
+            chapterWindowEnd = window.End;
+            text.SelectAll();
+            text.SelectionColor = CurrentInk;
+            text.Select(0, 0);
+            if (readingOnly) ApplyReadingScrollBar();
+            if (endOfWindow)
+                SendMessage(text.Handle, VerticalScrollMessage, (IntPtr)7, IntPtr.Zero);
+            else
+                ScrollToOffset(offset);
+        }
+        finally { changingChapter = false; }
         SelectCurrentContents();
         UpdatePageControls();
     }
 
     private void ScrollToOffset(int offset)
     {
-        int position = Math.Max(0, Math.Min(text.TextLength, offset));
+        int position = Math.Max(0, Math.Min(text.TextLength, offset - chapterWindowStart));
         text.Select(position, 0);
         int line = (int)SendMessage(text.Handle, LineFromChar, IntPtr.Zero, (IntPtr)position);
         int current = (int)SendMessage(text.Handle, GetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero);
@@ -1703,7 +1741,7 @@ internal sealed class ReaderWindow : Form
     {
         if (!text.IsHandleCreated) return 0;
         int line = (int)SendMessage(text.Handle, GetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero);
-        return Math.Max(0, (int)SendMessage(text.Handle, LineIndex, (IntPtr)line, IntPtr.Zero));
+        return chapterWindowStart + Math.Max(0, (int)SendMessage(text.Handle, LineIndex, (IntPtr)line, IntPtr.Zero));
     }
 
     private void TurnPage(int direction)
@@ -1713,17 +1751,31 @@ internal sealed class ReaderWindow : Form
         SendMessage(text.Handle, VerticalScrollMessage, (IntPtr)(direction < 0 ? 2 : 3), IntPtr.Zero);
         if (CurrentOffset() == before)
         {
+            if (TurnChapterWindow(direction)) return;
             int target = activeChapter + direction;
-            if (target >= 0 && target < chapters.Count)
+            if (target >= 0 && target < loadedBook.Chapters.Count)
                 ShowChapter(target, direction < 0 ? int.MaxValue : 0);
         }
         UpdatePageControls();
         SaveQuietly();
     }
 
+    private bool TurnChapterWindow(int direction)
+    {
+        if (activeChapter < 0 || !paper.Visible || chapterWindowEnd == 0) return false;
+        if (direction < 0 && chapterWindowStart > 0)
+            ShowChapterWindow(activeChapter, chapterWindowStart - 1, true);
+        else if (direction > 0 && chapterWindowEnd < loadedBook.Chapters[activeChapter].Length)
+            ShowChapterWindow(activeChapter, chapterWindowEnd, false);
+        else return false;
+        SaveQuietly();
+        return true;
+    }
+
     private void UpdatePageControls()
     {
         bool loaded = activeChapter >= 0;
+        var chapters = loadedBook == null ? null : loadedBook.Chapters;
         contentsButton.Enabled = loaded;
         if (!loaded || !paper.Visible)
         {
@@ -1735,9 +1787,11 @@ internal sealed class ReaderWindow : Form
             var scroll = new ScrollInfo { Size = (uint)Marshal.SizeOf(typeof(ScrollInfo)), Mask = 7 };
             bool canScroll = GetScrollInfo(text.Handle, 1, ref scroll) &&
                 scroll.Position < scroll.Maximum - Math.Max(0, (int)scroll.Page - 1);
+            bool moreInChapter = chapterWindowEnd > 0 && chapterWindowEnd < chapters[activeChapter].Length;
             previous.Enabled = activeChapter > 0 || CurrentOffset() > 0;
-            next.Enabled = activeChapter + 1 < chapters.Count || canScroll;
-            double fraction = canScroll ? (double)CurrentOffset() / Math.Max(1, text.TextLength - 1) : 1;
+            next.Enabled = activeChapter + 1 < chapters.Count || canScroll || moreInChapter;
+            int length = chapterWindowEnd == 0 ? text.TextLength : chapters[activeChapter].Length;
+            double fraction = canScroll || moreInChapter ? (double)CurrentOffset() / Math.Max(1, length - 1) : 1;
             readingProgress = Math.Min(1, (activeChapter + fraction) / chapters.Count);
         }
         chapterStatus.Text = loaded ? (activeChapter + 1) + " / " + chapters.Count + "  " + chapters[activeChapter].Name : "";
@@ -1859,6 +1913,12 @@ internal sealed class ReaderWindow : Form
             return true;
         }
         return base.ProcessCmdKey(ref message, keyData);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && loadedBook != null) loadedBook.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs args)

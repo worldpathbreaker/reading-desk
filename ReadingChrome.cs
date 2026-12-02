@@ -248,6 +248,27 @@ internal sealed class ReadingBodyInput : ReadingToolWindow
     }
 }
 
+internal sealed class ReadingTextBox : RichTextBox
+{
+    public Func<int> WheelPosition;
+    public Action<int> WheelAtEdge;
+
+    protected override void WndProc(ref Message message)
+    {
+        const int MouseWheel = 0x020A;
+        int delta = message.Msg == MouseWheel ? (short)(message.WParam.ToInt64() >> 16) : 0;
+        if (Math.Abs(delta) < 120 || WheelPosition == null || WheelAtEdge == null ||
+            SystemInformation.MouseWheelScrollLines == 0 || ModifierKeys != Keys.None)
+        {
+            base.WndProc(ref message);
+            return;
+        }
+        int before = WheelPosition();
+        base.WndProc(ref message);
+        if (WheelPosition() == before) WheelAtEdge(delta > 0 ? -1 : 1);
+    }
+}
+
 internal sealed class ReadingPaper : Panel
 {
     public ReadingPaper()
