@@ -209,6 +209,7 @@ internal sealed class ReaderWindow : Form
     private readonly ReaderButton previous = new ReaderButton();
     private readonly ReaderButton next = new ReaderButton();
     private readonly ReaderButton import = new ReaderButton();
+    private readonly ReaderButton emptyImport = new ReaderButton();
     private readonly Panel emptyState = new Panel();
     private readonly Panel pageProgress = new Panel();
     private readonly ContextMenuStrip fontMenu = new ReaderPopup();
@@ -1242,7 +1243,6 @@ internal sealed class ReaderWindow : Form
         paper.Controls.Add(text);
         LayoutPaper();
         emptyState.Dock = DockStyle.Fill;
-        var emptyImport = new ReaderButton();
         ConfigureButton(emptyImport, "导入小说", ReaderGlyph.Plus, ReaderButtonStyle.Accent, ReaderTheme.Paper);
         emptyImport.Click += ImportBook;
         BuildCenteredState(emptyState, new Label { Text = "书架还是空的" },
@@ -1507,6 +1507,7 @@ internal sealed class ReaderWindow : Form
 
     private async void ImportBook(object sender, EventArgs args)
     {
+        if (loadingBook) return;
         string source;
         using (var dialog = new OpenFileDialog { Title = "导入本地小说", Filter = "小说文件 (*.txt;*.epub)|*.txt;*.epub", CheckFileExists = true })
         {
@@ -1534,21 +1535,54 @@ internal sealed class ReaderWindow : Form
             var loaded = await Task.Run(delegate
             {
                 Directory.CreateDirectory(LibraryFolder);
-                File.Copy(source, target);
-                try { return Books.Load(target); }
-                catch { File.Delete(target); throw; }
+                try
+                {
+                    File.Copy(source, target);
+                    return Books.Load(target);
+                }
+                catch { DiscardImportCopy(target); throw; }
             });
-            if (IsDisposed) return;
+            if (IsDisposed) { DiscardImportCopy(target); return; }
             SaveProgress();
             var book = new Book { Name = Path.GetFileNameWithoutExtension(source), File = name };
+            string previousSelection = state.SelectedBook;
             state.Library.Add(book);
-            changingBook = true;
-            shelf.SelectedBook = book;
-            changingBook = false;
+            state.SelectedBook = book.File;
+            try { SaveState(); }
+            catch
+            {
+                state.Library.Remove(book);
+                state.SelectedBook = previousSelection;
+                DiscardImportCopy(target);
+                throw;
+            }
+            SelectShelfBook(book);
             DisplayBook(book, loaded);
-            SaveState();
         }
         finally { if (!IsDisposed) SetLoading(false); }
+    }
+
+    private static void DiscardImportCopy(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static string LibraryCopyPath(Book book)
+    {
+        string file = book.File;
+        if (string.IsNullOrWhiteSpace(file) || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            file != file.TrimEnd(' ', '.') || Path.GetFileName(file) != file)
+            throw new InvalidDataException("书架中的文件名无效。");
+        return Path.Combine(LibraryFolder, file);
+    }
+
+    private void SelectShelfBook(Book book)
+    {
+        changingBook = true;
+        try { shelf.SelectedBook = book; }
+        finally { changingBook = false; }
     }
 
     private async void OpenSelectedBook()
@@ -1559,17 +1593,14 @@ internal sealed class ReaderWindow : Form
         SaveProgress();
         try
         {
-            if (Path.GetFileName(book.File) != book.File)
-                throw new InvalidDataException("书架中的文件名无效。");
-            var loaded = await Task.Run(() => Books.Load(Path.Combine(LibraryFolder, book.File)));
+            string path = LibraryCopyPath(book);
+            var loaded = await Task.Run(() => Books.Load(path));
             if (!IsDisposed) { DisplayBook(book, loaded); SaveQuietly(); }
         }
         catch (Exception error)
         {
             if (IsDisposed) return;
-            changingBook = true;
-            shelf.SelectedBook = activeBook;
-            changingBook = false;
+            SelectShelfBook(activeBook);
             MessageBox.Show(this, error.Message, "打不开小说");
         }
         finally { if (!IsDisposed) SetLoading(false); }
@@ -1578,12 +1609,14 @@ internal sealed class ReaderWindow : Form
     private void SetLoading(bool loading)
     {
         loadingBook = loading;
-        shelf.Enabled = import.Enabled = !loading;
+        shelf.Enabled = import.Enabled = emptyImport.Enabled = !loading;
         UseWaitCursor = loading;
     }
 
     private void DisplayBook(Book book, LoadedBook loaded)
     {
+        activeChapter = -1;
+        resizeOffset = null;
         activeBook = book;
         chapters = loaded.Chapters;
         state.SelectedBook = book.File;
