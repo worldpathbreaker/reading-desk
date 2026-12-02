@@ -2,10 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 internal enum ReaderGlyph { None, Book, Shelf, Pin, Settings, Home, Back, Refresh, Plus, Contents, Previous, Next, Type, Eye, Down, Check }
-internal enum ReaderButtonStyle { Plain, Outline, Accent, Header, HeaderSelected }
+internal enum ReaderButtonStyle { Plain, Outline, Accent, Header, HeaderSelected, Danger }
 
 internal static class ReaderTheme
 {
@@ -15,6 +16,8 @@ internal static class ReaderTheme
     public static readonly Color AccentHover = Color.FromArgb(0, 100, 63);
     public static readonly Color AccentLight = Color.FromArgb(205, 233, 220);
     public static readonly Color AccentSoft = Color.FromArgb(225, 241, 233);
+    public static readonly Color Danger = Color.FromArgb(169, 48, 53);
+    public static readonly Color DangerHover = Color.FromArgb(143, 35, 42);
     public static readonly Color Paper = Color.FromArgb(252, 253, 253);
     public static readonly Color Surface = Color.FromArgb(246, 248, 249);
     public static readonly Color Side = Color.FromArgb(235, 239, 242);
@@ -184,6 +187,10 @@ internal class ReaderButton : Button
                 fill = hovered || pressed ? ReaderTheme.AccentHover : ReaderTheme.Accent;
                 foreground = Color.White;
                 break;
+            case ReaderButtonStyle.Danger:
+                fill = hovered || pressed ? ReaderTheme.DangerHover : ReaderTheme.Danger;
+                foreground = Color.White;
+                break;
             case ReaderButtonStyle.Outline:
                 fill = hovered || pressed ? soft : ReaderTheme.Surface;
                 border = ReaderTheme.Rule;
@@ -336,6 +343,7 @@ internal sealed class ReaderShelfPicker : ReaderButton
     public bool CanRestoreHidden { get; set; }
     public bool HasWorkDirectory { get; set; }
     public event EventHandler SelectedBookChanged;
+    public event EventHandler ManageRequested;
     public event EventHandler FolderRequested;
     public event EventHandler RestoreHiddenRequested;
 
@@ -382,6 +390,7 @@ internal sealed class ReaderShelfPicker : ReaderButton
             Padding = new Padding(3, 4, 0, 0), WrapContents = false
         };
         var chooseFolder = AddShelfAction(actions, "工作目录…", FolderRequested);
+        if (books.Count > 0) AddShelfAction(actions, "管理书架", ManageRequested);
         if (CanRestoreHidden) AddShelfAction(actions, "恢复已隐藏", RestoreHiddenRequested);
         content.Controls.Add(rows);
         if (books.Count == 0)
@@ -564,6 +573,131 @@ internal sealed class ReaderDirectoryDialog : Form
         Controls.Add(button);
         return button;
     }
+}
+
+internal sealed class ReaderLibraryDialog : Form
+{
+    public IList<Book> SelectedBooks { get; private set; }
+
+    public ReaderLibraryDialog(IList<Book> books, Book current)
+    {
+        Text = "管理书架";
+        ClientSize = new Size(464, 352);
+        StartPosition = FormStartPosition.CenterParent;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ShowInTaskbar = MinimizeBox = MaximizeBox = false;
+        Font = ReaderTheme.Interface;
+        BackColor = ReaderTheme.Surface;
+
+        var library = new Panel { Dock = DockStyle.Fill };
+        var confirmation = new Panel { Dock = DockStyle.Fill, Visible = false };
+        var heading = LabelAt("本地书架", 20, 17, 424, 30, ReaderTheme.Display, ReaderTheme.Ink);
+        var description = LabelAt("勾选一本或多本小说，再移除所选。", 20, 51, 424, 24, ReaderTheme.Interface, ReaderTheme.Muted);
+        var frame = new Panel { Bounds = new Rectangle(20, 88, 424, 202), BackColor = ReaderTheme.Rule, Padding = new Padding(1) };
+        var list = new CheckedListBox
+        {
+            Dock = DockStyle.Fill, AccessibleName = "勾选要移除的小说", IntegralHeight = false, CheckOnClick = true,
+            BackColor = ReaderTheme.Paper, ForeColor = ReaderTheme.Ink, BorderStyle = BorderStyle.None
+        };
+        foreach (Book book in books) list.Items.Add(book);
+        if (list.Items.Count > 0) list.SelectedIndex = Math.Max(0, books.IndexOf(current));
+        frame.Controls.Add(list);
+
+        var toggleAll = ActionAt("全选", 20, 306, 65, ReaderButtonStyle.Plain);
+        var countLabel = LabelAt("", 92, 306, 145, 34, ReaderTheme.Interface, ReaderTheme.Muted);
+        var close = ActionAt("关闭", 257, 306, 66, ReaderButtonStyle.Plain);
+        close.DialogResult = DialogResult.Cancel;
+        var remove = ActionAt("移除所选", 331, 306, 113, ReaderButtonStyle.Outline);
+        Action<int> updateCount = count =>
+        {
+            remove.Enabled = count > 0;
+            toggleAll.Enabled = list.Items.Count > 0;
+            toggleAll.Text = count == list.Items.Count && count > 0 ? "清空" : "全选";
+            countLabel.Text = "已勾选 " + count + " 本";
+        };
+        bool checkingAll = false;
+        list.ItemCheck += delegate(object _, ItemCheckEventArgs args)
+        {
+            if (checkingAll) return;
+            int count = list.CheckedItems.Count;
+            if (args.CurrentValue == CheckState.Checked) count--;
+            if (args.NewValue == CheckState.Checked) count++;
+            updateCount(count);
+        };
+        toggleAll.Click += delegate
+        {
+            bool check = list.CheckedItems.Count != list.Items.Count;
+            checkingAll = true;
+            list.BeginUpdate();
+            try
+            {
+                for (int index = 0; index < list.Items.Count; index++) list.SetItemChecked(index, check);
+            }
+            finally { list.EndUpdate(); checkingAll = false; }
+            updateCount(list.CheckedItems.Count);
+        };
+        updateCount(0);
+        library.Controls.AddRange(new Control[] { heading, description, frame, toggleAll, countLabel, close, remove });
+
+        var confirmHeading = LabelAt("", 20, 20, 424, 35, ReaderTheme.Display, ReaderTheme.Ink);
+        var bookCard = new Panel { Bounds = new Rectangle(20, 71, 424, 116), BackColor = ReaderTheme.Rule, Padding = new Padding(1) };
+        var selectedList = new ReaderBookList(34) { Dock = DockStyle.Fill, AccessibleName = "本次移除的小说" };
+        bookCard.Controls.Add(selectedList);
+        var keepFiles = LabelAt("仅从书架移除会保留文件和阅读进度，可从书架菜单恢复。",
+            20, 200, 424, 32, ReaderTheme.Interface, ReaderTheme.Ink);
+        var deleteFiles = LabelAt("删除文件会永久删除工作目录里的书籍文件和阅读进度。",
+            20, 235, 424, 32, ReaderTheme.Interface, ReaderTheme.DangerHover);
+        var back = ActionAt("返回书架", 108, 306, 90, ReaderButtonStyle.Plain);
+        var hide = ActionAt("仅从书架移除", 206, 306, 120, ReaderButtonStyle.Outline);
+        var delete = ActionAt("删除文件", 334, 306, 110, ReaderButtonStyle.Danger);
+        hide.DialogResult = DialogResult.OK;
+        delete.DialogResult = DialogResult.Yes;
+        confirmation.Controls.AddRange(new Control[] { confirmHeading, bookCard, keepFiles, deleteFiles, back, hide, delete });
+        Controls.AddRange(new Control[] { library, confirmation });
+
+        CancelButton = close;
+        Shown += delegate { list.Focus(); };
+        remove.Click += delegate
+        {
+            SelectedBooks = list.CheckedItems.Cast<Book>().ToList();
+            if (SelectedBooks.Count == 0) return;
+            selectedList.Items.Clear();
+            selectedList.LoadBooks(SelectedBooks, null);
+            confirmHeading.Text = "怎样移除这 " + SelectedBooks.Count + " 本小说？";
+            library.Hide();
+            confirmation.Show();
+            CancelButton = back;
+            back.DialogResult = DialogResult.None;
+            back.Focus();
+        };
+        back.Click += delegate
+        {
+            confirmation.Hide();
+            library.Show();
+            CancelButton = close;
+            list.Focus();
+        };
+    }
+
+    private static Label LabelAt(string text, int x, int y, int width, int height, Font font, Color foreground)
+    {
+        return new Label
+        {
+            Text = text, Bounds = new Rectangle(x, y, width, height), Font = font, ForeColor = foreground,
+            TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false
+        };
+    }
+
+    private static ReaderButton ActionAt(string text, int x, int y, int width, ReaderButtonStyle style)
+    {
+        return new ReaderButton
+        {
+            Text = text, Bounds = new Rectangle(x, y, width, 34), ReaderStyle = style, BackColor = ReaderTheme.Surface
+        };
+    }
+
 }
 
 internal class ReaderBar : Panel

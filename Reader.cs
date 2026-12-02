@@ -246,6 +246,7 @@ internal sealed class ReaderWindow : Form
     private bool changingChapter;
     private bool loadingBook;
     private bool scanningShelf;
+    private bool managingLibrary;
     private bool pointerEntered;
     private bool windowMoving;
     private bool showingFileDialog;
@@ -1209,6 +1210,7 @@ internal sealed class ReaderWindow : Form
             shelf.SetBounds(4, 3, Math.Max(1, shelfWidth - shelfInset), height - 6);
         };
         shelf.SelectedBookChanged += delegate { if (!changingBook) OpenSelectedBook(); };
+        shelf.ManageRequested += ManageLibrary;
         shelf.FolderRequested += ChooseLibraryDirectory;
         shelf.RestoreHiddenRequested += RestoreHiddenBooks;
 
@@ -1553,7 +1555,7 @@ internal sealed class ReaderWindow : Form
 
     private async Task SyncShelf()
     {
-        if (!HasWorkDirectory || scanningShelf || loadingBook || showingFileDialog || shelf.DroppedDown || IsDisposed) return;
+        if (!HasWorkDirectory || scanningShelf || loadingBook || managingLibrary || showingFileDialog || shelf.DroppedDown || IsDisposed) return;
         string folder = LibraryFolder;
         scanningShelf = true;
         try
@@ -1563,7 +1565,7 @@ internal sealed class ReaderWindow : Form
                 return Directory.GetFiles(folder).Where(IsBookFile).Select(Path.GetFileName)
                     .OrderBy(name => name, StringComparer.CurrentCultureIgnoreCase).ToArray();
             });
-            if (IsDisposed || loadingBook || showingFileDialog || shelf.DroppedDown ||
+            if (IsDisposed || loadingBook || managingLibrary || showingFileDialog || shelf.DroppedDown ||
                 !SamePath(folder, LibraryFolder)) return;
 
             var known = new Dictionary<string, Book>(StringComparer.OrdinalIgnoreCase);
@@ -1607,7 +1609,7 @@ internal sealed class ReaderWindow : Form
 
     private async void ChooseLibraryDirectory(object sender, EventArgs args)
     {
-        if (loadingBook) return;
+        if (loadingBook || managingLibrary) return;
         using (var dialog = new FolderBrowserDialog
         {
             Description = "选择本地阅读的工作目录。目录里的 EPUB 和 TXT 会自动加入书架。",
@@ -1760,7 +1762,7 @@ internal sealed class ReaderWindow : Form
 
     private async void RestoreHiddenBooks(object sender, EventArgs args)
     {
-        if (loadingBook) return;
+        if (loadingBook || managingLibrary) return;
         var hidden = state.Library.Where(book => book.Hidden && SamePath(book.Folder, LibraryFolder)).ToList();
         foreach (Book book in hidden) book.Hidden = false;
         try { SaveState(); }
@@ -1875,6 +1877,86 @@ internal sealed class ReaderWindow : Form
         changingBook = true;
         try { shelf.SelectedBook = book; }
         finally { changingBook = false; }
+    }
+
+    private void ManageLibrary(object sender, EventArgs args)
+    {
+        if (loadingBook || shelfBooks.Count == 0) return;
+
+        managingLibrary = true;
+        try
+        {
+            using (var dialog = new ReaderLibraryDialog(shelfBooks, shelf.SelectedBook))
+            {
+                DialogResult choice = dialog.ShowDialog(this);
+                if (choice != DialogResult.OK && choice != DialogResult.Yes) return;
+                try { RemoveBooks(dialog.SelectedBooks, choice == DialogResult.Yes); }
+                catch (IOException error) { MessageBox.Show(this, error.Message, "无法更新书架"); }
+                catch (UnauthorizedAccessException error) { MessageBox.Show(this, error.Message, "无法更新书架"); }
+            }
+        }
+        finally { managingLibrary = false; }
+    }
+
+    private void RemoveBooks(IList<Book> books, bool deleteFiles)
+    {
+        if (loadingBook || books == null) return;
+        var removed = new HashSet<Book>(books);
+        removed.IntersectWith(shelfBooks.Where(book => SamePath(book.Folder, LibraryFolder)));
+        if (removed.Count == 0) return;
+
+        foreach (Book book in removed) book.Hidden = true;
+        try { SaveState(); }
+        catch
+        {
+            foreach (Book book in removed) book.Hidden = false;
+            throw;
+        }
+
+        var failed = new List<Book>();
+        if (deleteFiles)
+        {
+            foreach (var group in removed.GroupBy(book => book.File, StringComparer.OrdinalIgnoreCase).ToList())
+            {
+                try
+                {
+                    string path = LibraryCopyPath(group.First());
+                    if (!IsBookFile(path)) throw new InvalidDataException("只能删除工作目录里的 EPUB 或 TXT 文件。");
+                    File.Delete(path);
+                    foreach (Book book in state.Library.Where(book => SamePath(book.Folder, LibraryFolder) &&
+                        SamePath(book.File, group.Key))) removed.Add(book);
+                }
+                catch (InvalidDataException) { failed.AddRange(group); }
+                catch (IOException) { failed.AddRange(group); }
+                catch (UnauthorizedAccessException) { failed.AddRange(group); }
+            }
+            foreach (Book book in failed)
+            {
+                book.Hidden = false;
+                removed.Remove(book);
+            }
+            state.Library.RemoveAll(removed.Contains);
+        }
+
+        bool clearedActive = removed.Contains(activeBook);
+        Book selection = shelf.SelectedBook;
+        int replacementIndex = shelfBooks.FindIndex(removed.Contains);
+        shelfBooks.RemoveAll(removed.Contains);
+        if (removed.Contains(selection) || clearedActive)
+            selection = shelfBooks.Count == 0 ? null : shelfBooks[Math.Min(replacementIndex, shelfBooks.Count - 1)];
+        if (clearedActive || removed.Any(book => SamePath(state.SelectedBook, book.File)))
+            state.SelectedBook = selection == null ? null : selection.File;
+        if (clearedActive) ClearCurrentBook();
+        SelectShelfBook(selection);
+        shelf.CanRestoreHidden = state.Library.Any(book => book.Hidden && SamePath(book.Folder, LibraryFolder));
+        SaveState();
+        if (activeBook == null && selection != null) OpenSelectedBook();
+        if (failed.Count > 0)
+        {
+            string titles = string.Join("、", failed.Take(5));
+            throw new IOException(failed.Count + " 本小说的文件未能删除，仍保留在书架。\n" + titles +
+                (failed.Count > 5 ? " 等" : ""));
+        }
     }
 
     private void ClearCurrentBook()
