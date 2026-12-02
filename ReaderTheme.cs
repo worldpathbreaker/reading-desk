@@ -329,7 +329,8 @@ internal sealed class ReaderPopupRenderer : ToolStripProfessionalRenderer
 
 internal sealed class ReaderShelfPicker : ReaderButton
 {
-    private readonly ReaderPopup menu = new ReaderPopup { ShowCheckMargin = true, ShowItemToolTips = true };
+    private readonly ReaderPopup menu = new ReaderPopup();
+    private readonly IList<Book> books;
     private Book selectedBook;
     public bool DroppedDown { get { return menu.Visible; } }
     public event EventHandler SelectedBookChanged;
@@ -339,45 +340,72 @@ internal sealed class ReaderShelfPicker : ReaderButton
         get { return selectedBook; }
         set
         {
-            if (selectedBook == value) return;
+            bool changed = selectedBook != value;
             selectedBook = value;
-            Text = value == null ? "暂无藏书" : value.Name ?? value.File;
+            Text = value != null ? value.ToString() : books.Count == 0 ? "暂无藏书" : "选择小说";
             AccessibleDescription = Text;
-            if (SelectedBookChanged != null) SelectedBookChanged(this, EventArgs.Empty);
+            if (changed && SelectedBookChanged != null) SelectedBookChanged(this, EventArgs.Empty);
         }
     }
 
     public ReaderShelfPicker(IList<Book> books)
     {
-        Text = AccessibleDescription = "暂无藏书";
+        this.books = books;
+        SelectedBook = null;
         AccessibleName = "本地书架";
         AccessibleRole = AccessibleRole.ButtonDropDown;
         Font = ReaderTheme.Interface;
         Glyph = ReaderGlyph.Shelf;
         DropDownIndicator = true;
-        menu.Opened += delegate { ReaderStyle = ReaderButtonStyle.HeaderSelected; };
         menu.Closed += delegate { ReaderStyle = ReaderButtonStyle.Plain; };
-        Click += delegate
+        Click += delegate { ShowShelf(); };
+    }
+
+    private void ShowShelf()
+    {
+        if (menu.Visible) return;
+        while (menu.Items.Count > 0) menu.Items[0].Dispose();
+        var screen = Screen.FromControl(this).WorkingArea;
+        int width = Math.Min(Math.Min(Math.Max(Width, 310), 380), screen.Width - 20);
+        var rows = new ReaderBookList(34) { Dock = DockStyle.Fill };
+        rows.LoadBooks(books, SelectedBook);
+        int rowLimit = Math.Max(1, Math.Min(8, (screen.Height - 78) / rows.ItemHeight));
+        int height = Math.Max(1, Math.Min(books.Count, rowLimit)) * rows.ItemHeight;
+        var content = new Panel { Size = new Size(width, height), BackColor = ReaderTheme.Paper };
+        content.Controls.Add(rows);
+        if (books.Count == 0)
         {
-            if (menu.Visible) return;
-            while (menu.Items.Count > 0) menu.Items[0].Dispose();
-            int width = Math.Min(Math.Max(Width, 210), 370);
-            menu.MinimumSize = new Size(width, 0);
-            menu.MaximumSize = new Size(0, 350);
-            foreach (Book book in books)
+            rows.Visible = false;
+            content.Controls.Add(new Label
             {
-                string title = book.Name ?? book.File ?? "未命名小说";
-                var item = new ToolStripMenuItem(title.Replace("&", "&&"))
-                {
-                    Checked = book == SelectedBook, AutoSize = false, Size = new Size(width, 35), ToolTipText = title
-                };
-                item.Click += delegate { SelectedBook = book; };
-                menu.Items.Add(item);
-            }
-            if (menu.Items.Count == 0)
-                menu.Items.Add(new ToolStripMenuItem("暂无藏书，请先导入小说") { Enabled = false, AutoSize = false, Size = new Size(width, 35) });
-            menu.Show(this, new Point(0, Height + 5));
+                Text = "暂无藏书，请先导入小说",
+                Dock = DockStyle.Fill, ForeColor = ReaderTheme.Muted, TextAlign = ContentAlignment.MiddleCenter
+            });
+        }
+        rows.MouseUp += delegate(object _, MouseEventArgs args)
+        {
+            int index = rows.IndexFromPoint(args.Location);
+            if (args.Button == MouseButtons.Left && index >= 0 && rows.GetItemRectangle(index).Contains(args.Location))
+                SelectFromShelf((Book)rows.Items[index]);
         };
+        rows.KeyDown += delegate(object _, KeyEventArgs args)
+        {
+            if (args.KeyCode != Keys.Enter && args.KeyCode != Keys.Escape) return;
+            args.SuppressKeyPress = true;
+            SelectFromShelf(args.KeyCode == Keys.Enter ? rows.SelectedItem as Book : null);
+        };
+        menu.Items.Add(new ToolStripControlHost(content) { AutoSize = false, Size = content.Size, Margin = Padding.Empty });
+        menu.Show(this, new Point(0, Height + 5));
+        if (!menu.Visible) return;
+        ReaderStyle = ReaderButtonStyle.HeaderSelected;
+        if (books.Count > 0) rows.Focus();
+    }
+
+    private void SelectFromShelf(Book book)
+    {
+        menu.Close();
+        Focus();
+        if (book != null) SelectedBook = book;
     }
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
@@ -394,6 +422,62 @@ internal sealed class ReaderShelfPicker : ReaderButton
     {
         if (disposing) menu.Dispose();
         base.Dispose(disposing);
+    }
+}
+
+internal sealed class ReaderBookList : ListBox
+{
+    public ReaderBookList(int height)
+    {
+        AccessibleName = "本地小说列表";
+        IntegralHeight = false;
+        BackColor = ReaderTheme.Paper;
+        ForeColor = ReaderTheme.Ink;
+        BorderStyle = BorderStyle.None;
+        DrawMode = DrawMode.OwnerDrawFixed;
+        ItemHeight = height;
+    }
+
+    public void LoadBooks(IList<Book> books, Book current)
+    {
+        BeginUpdate();
+        try
+        {
+            foreach (Book book in books) Items.Add(book);
+            if (Items.Count > 0) SelectedIndex = Math.Max(0, books.IndexOf(current));
+        }
+        finally { EndUpdate(); }
+    }
+
+    protected override void OnDrawItem(DrawItemEventArgs args)
+    {
+        base.OnDrawItem(args);
+        if (args.Index < 0) return;
+        var book = (Book)Items[args.Index];
+        bool selected = (args.State & DrawItemState.Selected) != 0;
+        Color foreground = selected ? ReaderTheme.AccentHover : ReaderTheme.Ink;
+        using (var brush = new SolidBrush(ReaderTheme.Paper)) args.Graphics.FillRectangle(brush, args.Bounds);
+        var row = Rectangle.Inflate(args.Bounds, -5, -2);
+        if (selected)
+        {
+            args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var shape = ReaderTheme.Rounded(row, 6))
+            using (var brush = new SolidBrush(ReaderTheme.AccentSoft))
+                args.Graphics.FillPath(brush, shape);
+        }
+        int iconSize = Math.Max(16, row.Height / 2);
+        ReaderTheme.DrawGlyph(args.Graphics, ReaderGlyph.Book,
+            new Rectangle(row.Left + 8, row.Top + (row.Height - iconSize) / 2, iconSize, iconSize), foreground);
+        const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        int start = row.Left + iconSize + 17;
+        TextRenderer.DrawText(args.Graphics, book.ToString(), selected ? ReaderTheme.Strong : ReaderTheme.Interface,
+            new Rectangle(start, row.Top, Math.Max(1, row.Right - start - 63), row.Height), foreground, flags | TextFormatFlags.EndEllipsis);
+        string filename = book.File ?? "";
+        string format = filename.EndsWith(".epub", StringComparison.OrdinalIgnoreCase) ? "EPUB" :
+            filename.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ? "TXT" : "";
+        TextRenderer.DrawText(args.Graphics, format, ReaderTheme.Interface,
+            new Rectangle(row.Right - 57, row.Top, 45, row.Height), ReaderTheme.Muted, flags | TextFormatFlags.Right);
+        args.DrawFocusRectangle();
     }
 }
 
