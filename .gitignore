@@ -1,0 +1,11 @@
+/build/
+/bin/
+/obj/
+/.vs/
+*.user
+*.suo
+*.exe
+*.dll
+*.pdb
+*.nupkg
+*.nupkg.download
