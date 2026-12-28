@@ -401,6 +401,8 @@ internal sealed class ReaderWindow : Form
         var options = new ReaderButton();
         ConfigureButton(options, "窗口设置", ReaderGlyph.Settings, ReaderButtonStyle.Header, ReaderTheme.Header);
         hints.SetToolTip(options, "窗口设置");
+        windowOptions.Opened += delegate { options.ReaderStyle = ReaderButtonStyle.HeaderSelected; };
+        windowOptions.Closed += delegate { options.ReaderStyle = ReaderButtonStyle.Header; };
         options.Click += delegate
         {
             windowOptions.Show(options, new Point(options.Width, options.Height + 5), ToolStripDropDownDirection.BelowLeft);
@@ -652,69 +654,74 @@ internal sealed class ReaderWindow : Form
 
     private void BuildWindowOptions()
     {
-        windowOptions.ShowCheckMargin = true;
-        var only = new ToolStripMenuItem("纯正文模式") { ShortcutKeyDisplayString = "F9", Padding = new Padding(0, 5, 0, 5) };
-        only.Click += delegate { SetReadingOnly(true); };
-        windowOptions.Opening += delegate { only.Enabled = CanEnterReadingOnly; };
-        windowOptions.Items.Add(only);
-        var autoHide = new ToolStripMenuItem("鼠标移出隐藏，移回显示")
+        var panel = new ReaderSettings(state);
+        windowOptions.AutoSize = false;
+        windowOptions.ClientSize = new Size(panel.Width + 16, panel.Height + 16);
+        windowOptions.Items.Add(new ToolStripControlHost(panel) { AutoSize = false, Size = panel.Size, Margin = new Padding(0, 6, 0, 6) });
+        windowOptions.Opening += delegate
         {
-            CheckOnClick = true, Checked = state.HideOnLeave, Padding = new Padding(0, 5, 0, 5)
+            panel.AutoHide.FinishAnimation();
+            panel.FocusMode.Enabled = CanEnterReadingOnly;
+            panel.Proxy.Detail = ReaderProxyDialog.ModeName(state.ProxyMode);
         };
-        autoHide.CheckedChanged += delegate
+        panel.FocusMode.Click += delegate { windowOptions.Close(); SetReadingOnly(true); };
+        panel.AutoHide.CheckedChanged += delegate
         {
-            state.HideOnLeave = autoHide.Checked;
+            state.HideOnLeave = panel.AutoHide.Checked;
             pointerEntered = false;
             hoverTimer.Enabled = state.HideOnLeave;
             SaveQuietly();
         };
-        windowOptions.Items.Add(autoHide);
-        windowOptions.Items.Add(new ToolStripSeparator());
-        AddSettingsSlider("阅读区背景不透明度", 0, state.OpacityPercent, value =>
+        panel.OpacitySlider.Changed += value =>
         {
             bool wasTranslucent = HasTranslucentBackground;
             state.OpacityPercent = value;
-            ApplyAppearance();
-            if (wasTranslucent != HasTranslucentBackground) UpdateWeReadStyle();
-        });
-
-        windowOptions.Items.Add(new ToolStripSeparator());
-        var color = new ToolStripMenuItem { Padding = new Padding(0, 5, 0, 5) };
-        Action refreshColorLabel = () => color.Text = state.InkArgb == 0 ? "选择正文颜色…" : "正文颜色  " + ToCssColor(BaseInk) + "…";
-        refreshColorLabel();
-        color.Click += delegate
-        {
-            using (var dialog = new ColorDialog { Color = BaseInk, FullOpen = true, AnyColor = true })
+            if (wasTranslucent != HasTranslucentBackground)
             {
-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                state.InkArgb = dialog.Color.ToArgb();
+                ApplyAppearance();
+                UpdateWeReadStyle();
             }
-            refreshColorLabel();
-            ApplyInk();
-            Activate();
-            SaveQuietly();
+            else SyncBackdrop();
+            ScheduleSettingsSave();
         };
-        windowOptions.Items.Add(color);
-        var depth = AddSettingsSlider("正文颜色深浅", 0, state.InkDepth, value =>
+        panel.InkSelected += color =>
+        {
+            if (color.IsEmpty)
+            {
+                windowOptions.Close();
+                using (var dialog = new ColorDialog { Color = BaseInk, FullOpen = true, AnyColor = true })
+                {
+                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                    color = dialog.Color;
+                }
+            }
+            state.InkArgb = color.ToArgb();
+            panel.RefreshInk(state);
+            ApplyInk();
+            ScheduleSettingsSave();
+        };
+        panel.DepthSlider.Changed += value =>
         {
             state.InkDepth = value;
+            panel.ResetInk.Enabled = state.InkArgb != 0 || value != 100;
             ApplyInk();
-        });
-        var reset = new ToolStripMenuItem("恢复默认正文颜色") { Padding = new Padding(0, 5, 0, 5) };
-        reset.Click += delegate
+            ScheduleSettingsSave();
+        };
+        panel.ResetInk.Click += delegate
         {
             state.InkArgb = 0;
             state.InkDepth = 100;
-            depth.Value = 100;
-            refreshColorLabel();
+            panel.RefreshInk(state);
             ApplyInk();
-            SaveQuietly();
+            ScheduleSettingsSave();
         };
-        windowOptions.Items.Add(reset);
-        windowOptions.Items.Add(new ToolStripSeparator());
-        var proxy = new ToolStripMenuItem("网络代理…") { Padding = new Padding(0, 5, 0, 5) };
-        proxy.Click += delegate { ConfigureProxy(); };
-        windowOptions.Items.Add(proxy);
+        panel.Proxy.Click += delegate { windowOptions.Close(); ConfigureProxy(); };
+    }
+
+    private void ScheduleSettingsSave()
+    {
+        saveTimer.Stop();
+        saveTimer.Start();
     }
 
     private void ConfigureProxy()
@@ -737,31 +744,6 @@ internal sealed class ReaderWindow : Form
                 return;
             }
         }
-    }
-
-    private TrackBar AddSettingsSlider(string name, int minimum, int initialValue, Action<int> changed)
-    {
-        var label = new ToolStripLabel { Margin = new Padding(7, 5, 0, 0) };
-        var slider = new TrackBar
-        {
-            Minimum = minimum, Maximum = 100, SmallChange = 1, LargeChange = 10, TickStyle = TickStyle.None,
-            Value = Math.Max(minimum, Math.Min(100, initialValue)),
-            AccessibleName = name, AutoSize = false, Width = 215, Height = 36,
-            BackColor = ReaderTheme.Paper
-        };
-        label.ForeColor = ReaderTheme.Accent;
-        label.Font = ReaderTheme.Strong;
-        label.Text = name + "  " + slider.Value + "%";
-        slider.ValueChanged += delegate
-        {
-            label.Text = name + "  " + slider.Value + "%";
-            changed(slider.Value);
-            saveTimer.Stop();
-            saveTimer.Start();
-        };
-        windowOptions.Items.Add(label);
-        windowOptions.Items.Add(new ToolStripControlHost(slider) { AutoSize = false, Size = slider.Size, Margin = new Padding(3, 0, 3, 3) });
-        return slider;
     }
 
     private bool HasTranslucentBackground { get { return state.OpacityPercent < 100; } }
@@ -941,9 +923,26 @@ internal sealed class ReaderWindow : Form
             page.AbsolutePath.StartsWith("/web/reader/", StringComparison.Ordinal);
     }
 
+    // A drag can produce changes faster than WebView2 can repaint. Keep only the newest pending style.
+    private bool applyingStyle, stylePending;
     private async void UpdateWeReadStyle()
     {
-        if (!IsWeReadReader()) return;
+        if (applyingStyle) { stylePending = true; return; }
+        applyingStyle = true;
+        try
+        {
+            do
+            {
+                stylePending = false;
+                if (IsDisposed || Disposing || !IsWeReadReader()) return;
+                await SendWeReadStyle();
+            } while (stylePending);
+        }
+        finally { applyingStyle = false; }
+    }
+
+    private async Task SendWeReadStyle()
+    {
         Color ink = CurrentInk;
         string shadow = ink.GetBrightness() < 0.54f ? "#fff" : "#191919";
         bool customInk = HasTranslucentBackground || state.InkArgb != 0 || state.InkDepth != 100;

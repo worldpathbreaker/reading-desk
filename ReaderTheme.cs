@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
 
-internal enum ReaderGlyph { None, Book, Shelf, Pin, Settings, Home, Back, Refresh, Plus, Contents, Previous, Next, Type, Eye, Down, Check }
+internal enum ReaderGlyph { None, Book, Shelf, Pin, Settings, Home, Back, Refresh, Plus, Contents, Previous, Next, Type, Eye, Down, Check, Pointer, Network }
 internal enum ReaderButtonStyle { Plain, Outline, Accent, Header, HeaderSelected, Danger }
 
 internal static class ReaderTheme
@@ -116,6 +116,15 @@ internal static class ReaderTheme
                     graphics.DrawLine(pen, 4, 12, 10, 12);
                     graphics.DrawLine(pen, 14, 15, 18, 15);
                     graphics.DrawLine(pen, 16, 8, 16, 15);
+                    break;
+                case ReaderGlyph.Pointer:
+                    graphics.DrawPolygon(pen, new[] { new Point(3, 2), new Point(17, 9), new Point(11, 10), new Point(15, 16),
+                        new Point(12, 18), new Point(8, 12), new Point(5, 16) });
+                    break;
+                case ReaderGlyph.Network:
+                    graphics.DrawEllipse(pen, 2, 2, 16, 16);
+                    graphics.DrawEllipse(pen, 6, 2, 8, 16);
+                    graphics.DrawLine(pen, 2, 10, 18, 10);
                     break;
                 case ReaderGlyph.Eye:
                     using (var outline = new GraphicsPath())
