@@ -1014,11 +1014,28 @@ internal sealed class ReaderWindow : Form
         pointerEntered = ContainsReadingPointer(Cursor.Position);
     }
 
-    private void HideReader()
+    internal void MinimizeReader()
     {
         if (WindowState == FormWindowState.Minimized) return;
         pointerEntered = false;
         lastVisibleState = WindowState;
+        if (readingOnly && WindowState == FormWindowState.Normal)
+        {
+            // WinForms adds the hidden caption and frame after the restore resize.
+            // Reapply the original bounds once it has finished processing that resize.
+            Rectangle saved = Bounds;
+            EventHandler restored = null;
+            restored = delegate
+            {
+                if (WindowState == FormWindowState.Minimized) return;
+                Resize -= restored;
+                BeginInvoke((Action)delegate
+                {
+                    if (readingOnly && WindowState == FormWindowState.Normal && Bounds != saved) Bounds = saved;
+                });
+            };
+            Resize += restored;
+        }
         SaveQuietly();
         WindowState = FormWindowState.Minimized;
     }
@@ -2326,7 +2343,7 @@ internal sealed class ReaderWindow : Form
             if (pointerHidden)
                 RevealPointerHiddenWindow(true);
             else if (Visible && WindowState != FormWindowState.Minimized && Form.ActiveForm == this)
-                HideReader();
+                MinimizeReader();
             else
             {
                 pointerEntered = false;

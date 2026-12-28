@@ -37,6 +37,8 @@ internal abstract class ReadingToolWindow : Form
 internal sealed class ReadingEye : ReadingToolWindow
 {
     private const double QuietOpacity = 0.32;
+    private const int ButtonWidth = 32;
+    private const int ButtonGap = 4;
     private readonly ReaderWindow main;
     private readonly ContextMenuStrip actions = new ContextMenuStrip();
     private readonly ToolTip hint = new ToolTip();
@@ -52,15 +54,31 @@ internal sealed class ReadingEye : ReadingToolWindow
     public ReadingEye(ReaderWindow reader) : base(reader)
     {
         main = reader;
-        Text = "恢复操作栏";
+        Text = "纯正文操作";
         AccessibleName = "恢复操作栏，拖动可移动窗口";
         AccessibleRole = AccessibleRole.PushButton;
-        ClientSize = new Size(32, 30);
+        ClientSize = new Size(ButtonWidth * 2 + ButtonGap, 30);
         BackColor = ReaderTheme.Header;
         Cursor = Cursors.Hand;
         Opacity = QuietOpacity;
-        using (var shape = ReaderTheme.Rounded(ClientRectangle, 8))
-            Region = new Region(shape);
+        var minimize = new ReaderButton
+        {
+            Size = new Size(ButtonWidth, Height), AccessibleName = "最小化",
+            Glyph = ReaderGlyph.Minimize, GlyphOnly = true, TabStop = false,
+            ReaderStyle = ReaderButtonStyle.Header, BackColor = BackColor
+        };
+        minimize.Click += delegate { Opacity = QuietOpacity; main.MinimizeReader(); };
+        minimize.MouseEnter += delegate { Opacity = 0.80; };
+        minimize.MouseLeave += delegate { ResetOpacity(); };
+        Controls.Add(minimize);
+        hint.SetToolTip(minimize, "最小化到任务栏");
+        using (var left = ReaderTheme.Rounded(minimize.Bounds, 8))
+        using (var right = ReaderTheme.Rounded(new Rectangle(ButtonWidth + ButtonGap, 0, ButtonWidth, Height), 8))
+        {
+            var buttons = new Region(left);
+            buttons.Union(right);
+            Region = buttons;
+        }
         hint.SetToolTip(this, "单击恢复操作栏 · 拖动移动窗口");
         actions.Renderer = new ToolStripProfessionalRenderer(new ReaderMenuColors());
         actions.ShowImageMargin = false;
@@ -96,7 +114,7 @@ internal sealed class ReadingEye : ReadingToolWindow
     protected override void OnPaint(PaintEventArgs args)
     {
         args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        ReaderTheme.DrawGlyph(args.Graphics, ReaderGlyph.Eye, new Rectangle(7, 6, 18, 18), ReaderTheme.HeaderText);
+        ReaderTheme.DrawGlyph(args.Graphics, ReaderGlyph.Eye, new Rectangle(ButtonWidth + ButtonGap + 7, 6, 18, 18), ReaderTheme.HeaderText);
         base.OnPaint(args);
     }
 
@@ -108,8 +126,13 @@ internal sealed class ReadingEye : ReadingToolWindow
 
     protected override void OnMouseLeave(EventArgs args)
     {
-        if (!holding && !actions.Visible) Opacity = QuietOpacity;
+        ResetOpacity();
         base.OnMouseLeave(args);
+    }
+
+    private void ResetOpacity()
+    {
+        if (!holding && !actions.Visible && !Region.IsVisible(PointToClient(MousePosition))) Opacity = QuietOpacity;
     }
 
     protected override void OnMouseDown(MouseEventArgs args)
@@ -155,7 +178,8 @@ internal sealed class ReadingEye : ReadingToolWindow
     {
         if (args.Button == MouseButtons.Left && holding && Capture)
             MoveReader(PointToScreen(args.Location));
-        bool toggle = args.Button == MouseButtons.Left && holding && !moving && ClientRectangle.Contains(args.Location);
+        bool toggle = args.Button == MouseButtons.Left && holding && !moving &&
+            args.X >= ButtonWidth + ButtonGap && ClientRectangle.Contains(args.Location);
         holding = false;
         moving = false;
         Capture = false;
