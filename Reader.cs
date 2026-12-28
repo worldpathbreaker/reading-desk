@@ -9,10 +9,35 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using System.Xml.Serialization;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+
+public enum ReaderProxyMode { System, Direct, Manual }
+
+internal static class ReaderProxy
+{
+    public static string NormalizeAddress(string value)
+    {
+        string address = (value ?? "").Trim();
+        if (!address.Contains("://")) address = "http://" + address;
+        Uri uri;
+        if (!Regex.IsMatch(address, @"\A(?:https?|socks5)://(?:[a-z0-9.-]+|\[[0-9a-f:.]+\]):[0-9]{1,5}/?\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
+            !Uri.TryCreate(address, UriKind.Absolute, out uri) || uri.Port < 1 || uri.Port > 65535 ||
+            (uri.HostNameType != UriHostNameType.Dns && uri.HostNameType != UriHostNameType.IPv4 && uri.HostNameType != UriHostNameType.IPv6))
+            throw new InvalidDataException("请输入代理地址和端口，例如 http://127.0.0.1:7890。");
+        return uri.Scheme + "://" + uri.Host + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
+    }
+
+    public static string BrowserArguments(ReaderProxyMode mode, string address)
+    {
+        if (mode == ReaderProxyMode.Manual) return "--proxy-server=" + NormalizeAddress(address);
+        return mode == ReaderProxyMode.Direct ? "--no-proxy-server" : "";
+    }
+}
 
 public sealed class ReaderState
 {
@@ -35,6 +60,8 @@ public sealed class ReaderState
     public bool LocalTab { get; set; }
     public string SelectedBook { get; set; }
     public string LibraryDirectory { get; set; }
+    public ReaderProxyMode ProxyMode { get; set; }
+    public string ProxyAddress { get; set; }
     public List<Book> Library { get; set; }
 
     public ReaderState()
@@ -684,6 +711,32 @@ internal sealed class ReaderWindow : Form
             SaveQuietly();
         };
         windowOptions.Items.Add(reset);
+        windowOptions.Items.Add(new ToolStripSeparator());
+        var proxy = new ToolStripMenuItem("网络代理…") { Padding = new Padding(0, 5, 0, 5) };
+        proxy.Click += delegate { ConfigureProxy(); };
+        windowOptions.Items.Add(proxy);
+    }
+
+    private void ConfigureProxy()
+    {
+        using (var dialog = new ReaderProxyDialog(state.ProxyMode, state.ProxyAddress))
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            var previousMode = state.ProxyMode;
+            string previousAddress = state.ProxyAddress;
+            if (previousMode == dialog.Mode && string.Equals(previousAddress ?? "", dialog.Address, StringComparison.Ordinal)) return;
+            state.ProxyMode = dialog.Mode;
+            state.ProxyAddress = dialog.Address;
+            try { SaveState(); }
+            catch (Exception error)
+            {
+                if (!(error is IOException) && !(error is UnauthorizedAccessException)) throw;
+                state.ProxyMode = previousMode;
+                state.ProxyAddress = previousAddress;
+                MessageBox.Show(this, "无法保存代理设置。\n" + error.Message, "网络代理");
+                return;
+            }
+        }
     }
 
     private TrackBar AddSettingsSlider(string name, int minimum, int initialValue, Action<int> changed)
@@ -1084,7 +1137,10 @@ internal sealed class ReaderWindow : Form
         try
         {
             Program.PrepareWebView();
-            var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.Data, "web"));
+            ReaderProxyMode proxyMode = state.ProxyMode;
+            string arguments = ReaderProxy.BrowserArguments(proxyMode, state.ProxyAddress);
+            var options = new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = arguments };
+            var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.Data, "web"), options);
             if (IsDisposed) return;
             view = new WebView2 { Dock = DockStyle.Fill, Visible = false };
             onlineContent.Controls.Add(view);
@@ -1119,7 +1175,9 @@ internal sealed class ReaderWindow : Form
             {
                 if (args.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
                 onlineStatusTitle.Text = "暂时打不开微信读书";
-                onlineStatus.Text = "请检查网络连接，再点击工具栏中的刷新。";
+                onlineStatus.Text = proxyMode == ReaderProxyMode.Manual
+                    ? "请检查代理服务是否正在运行，再点击刷新。更改代理后请重新打开软件。"
+                    : "请检查网络连接或窗口设置里的网络代理，再点击刷新。";
                 onlineStatusArea.Visible = !args.IsSuccess;
                 if (!args.IsSuccess) onlineStatusArea.BringToFront();
                 else

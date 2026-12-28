@@ -516,6 +516,134 @@ internal sealed class ReaderBookList : ListBox
     }
 }
 
+internal sealed class ReaderProxyDialog : Form
+{
+    private readonly ReaderButton[] modes = new ReaderButton[3];
+    private readonly Label description = new Label();
+    private readonly Label hint = new Label();
+    private readonly TextBox address = new TextBox();
+    public ReaderProxyMode Mode { get; private set; }
+    public string Address { get; private set; }
+
+    internal static string ModeName(ReaderProxyMode mode)
+    {
+        return mode == ReaderProxyMode.System ? "跟随系统" : mode == ReaderProxyMode.Direct ? "直接连接" : "手动配置";
+    }
+
+    public ReaderProxyDialog(ReaderProxyMode initialMode, string initialAddress)
+    {
+        Text = "网络代理";
+        ClientSize = new Size(422, 246);
+        StartPosition = FormStartPosition.CenterParent;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ShowInTaskbar = MinimizeBox = MaximizeBox = ShowIcon = false;
+        DoubleBuffered = true;
+        Font = ReaderTheme.Interface;
+        ForeColor = ReaderTheme.Ink;
+        BackColor = ReaderTheme.Paper;
+        Controls.Add(new Label { Text = "连接方式", Font = ReaderTheme.Strong, Bounds = new Rectangle(20, 16, 100, 22) });
+        Controls.Add(new Label { Text = "仅用于微信读书", TextAlign = ContentAlignment.TopRight, ForeColor = ReaderTheme.Muted,
+            Bounds = new Rectangle(242, 16, 160, 22) });
+
+        for (int i = 0; i < modes.Length; i++)
+        {
+            var choice = (ReaderProxyMode)i;
+            modes[i] = new ReaderButton {
+                Text = ModeName(choice), BackColor = ReaderTheme.Side, Bounds = new Rectangle(24 + i * 125, 47, 124, 34)
+            };
+            modes[i].Click += delegate { SelectMode(choice); };
+            Controls.Add(modes[i]);
+        }
+
+        description.Bounds = new Rectangle(20, 102, 382, 42);
+        description.Font = ReaderTheme.Strong;
+        description.TextAlign = ContentAlignment.MiddleLeft;
+        address.Text = initialAddress ?? "";
+        address.BorderStyle = BorderStyle.None;
+        address.Font = ReaderTheme.Interface;
+        address.BackColor = BackColor;
+        address.ForeColor = ForeColor;
+        address.AccessibleName = "代理地址和端口";
+        address.Bounds = new Rectangle(34, 115, 354, 24);
+        MouseDown += delegate(object sender, MouseEventArgs e)
+        {
+            if (address.Visible && description.Bounds.Contains(e.Location)) address.Focus();
+        };
+        address.Enter += delegate { Invalidate(); };
+        address.Leave += delegate { Invalidate(); };
+        address.TextChanged += delegate { UpdateHint(); };
+        hint.Bounds = new Rectangle(20, 149, 382, 32);
+        hint.ForeColor = ReaderTheme.Muted;
+        var notice = new Label { Text = "保存后重启软件生效", ForeColor = ReaderTheme.Muted,
+            Bounds = new Rectangle(20, 195, 182, 34), TextAlign = ContentAlignment.MiddleLeft };
+        var save = new ReaderButton { Text = "保存", BackColor = BackColor, ReaderStyle = ReaderButtonStyle.Accent, Bounds = new Rectangle(318, 195, 84, 34) };
+        var cancel = new ReaderButton { Text = "取消", BackColor = BackColor, ReaderStyle = ReaderButtonStyle.Outline,
+            DialogResult = DialogResult.Cancel, Bounds = new Rectangle(226, 195, 82, 34) };
+        save.Click += delegate
+        {
+            try { Address = Mode == ReaderProxyMode.Manual ? ReaderProxy.NormalizeAddress(address.Text) : ""; }
+            catch (System.IO.InvalidDataException error)
+            {
+                hint.ForeColor = ReaderTheme.Danger;
+                hint.Text = error.Message;
+                address.Focus();
+                Invalidate();
+                return;
+            }
+            DialogResult = DialogResult.OK;
+        };
+        AcceptButton = save;
+        CancelButton = cancel;
+        Controls.AddRange(new Control[] { description, address, hint, notice, cancel, save });
+        SelectMode(initialMode);
+        Shown += delegate { if (Mode == ReaderProxyMode.Manual) address.Focus(); else modes[(int)Mode].Focus(); };
+    }
+
+    private void SelectMode(ReaderProxyMode mode)
+    {
+        Mode = mode;
+        for (int i = 0; i < modes.Length; ++i)
+        {
+            bool selected = i == (int)mode;
+            modes[i].ReaderStyle = selected ? ReaderButtonStyle.Accent : ReaderButtonStyle.Plain;
+            modes[i].Font = selected ? ReaderTheme.Strong : ReaderTheme.Interface;
+            modes[i].AccessibleDescription = selected ? "已选中" : "";
+        }
+        description.Visible = mode != ReaderProxyMode.Manual;
+        address.Visible = mode == ReaderProxyMode.Manual;
+        description.Text = mode == ReaderProxyMode.System ? "使用 Windows 的网络代理设置" : "不使用代理，直接访问微信读书";
+        UpdateHint();
+        if (Visible && mode == ReaderProxyMode.Manual) address.Focus();
+    }
+
+    private void UpdateHint()
+    {
+        hint.ForeColor = ReaderTheme.Muted;
+        hint.Text = Mode == ReaderProxyMode.Manual ? "支持 HTTP、HTTPS 和 SOCKS5，例如 http://127.0.0.1:7890" :
+            Mode == ReaderProxyMode.System ? "如果系统没有配置代理，将直接连接。" : "适合当前网络可以直接打开微信读书的情况。";
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shape = ReaderTheme.Rounded(Rectangle.Inflate(Rectangle.Union(modes[0].Bounds, modes[2].Bounds), 4, 4), 10))
+        using (var fill = new SolidBrush(ReaderTheme.Side)) g.FillPath(fill, shape);
+        if (Mode == ReaderProxyMode.Manual)
+        {
+            Color outline = hint.ForeColor == ReaderTheme.Danger ? ReaderTheme.Danger : address.Focused ? ReaderTheme.Accent : ReaderTheme.Rule;
+            using (var shape = ReaderTheme.Rounded(description.Bounds, 8))
+            using (var pen = new Pen(outline, 1.5f)) g.DrawPath(pen, shape);
+        }
+        using (var pen = new Pen(ReaderTheme.Side))
+            g.DrawLine(pen, description.Left, hint.Bottom, description.Right, hint.Bottom);
+    }
+}
+
 internal sealed class ReaderDirectoryDialog : Form
 {
     public ReaderDirectoryDialog(string previous, string next)
