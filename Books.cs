@@ -43,6 +43,7 @@ internal sealed class ChapterLocation
 {
     public string Name;
     public long Position;
+    public long? TextPosition;
     public int Length;
 }
 
@@ -66,7 +67,7 @@ internal sealed class LoadedBook : IDisposable
     {
         this.isEpub = isEpub;
         string path = Path.Combine(Path.GetTempPath(), "ReadingDesk-" + Guid.NewGuid().ToString("N") + ".tmp");
-        content = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 16384, FileOptions.DeleteOnClose);
+        content = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete, 16384, FileOptions.DeleteOnClose);
     }
 
     public StreamWriter OpenTextWriter()
@@ -76,12 +77,25 @@ internal sealed class LoadedBook : IDisposable
 
     public void AddEpubChapter(Chapter chapter)
     {
-        Chapters.Add(new ChapterLocation { Name = chapter.Name, Position = content.Position });
+        var location = new ChapterLocation { Name = chapter.Name, Position = content.Position, Length = chapter.Text.Length };
         using (var writer = new BinaryWriter(content, Encoding.UTF8, true))
             writer.Write(chapter.Rtf);
+        // Keep the same character offsets as the rendered EPUB, without parsing RTF during a search.
+        location.TextPosition = content.Position;
+        using (var writer = OpenTextWriter()) writer.Write(chapter.Text);
+        Chapters.Add(location);
     }
 
-    public ChapterWindow ReadWindow(int index, int offset)
+    public FileStream OpenSearchStream()
+    {
+        // The reader and the worker must not share a seek position. The last handle
+        // closes the temporary book even when a search is cancelled during a book switch.
+        content.Flush();
+        return new FileStream(content.Name, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
+    }
+
+    public ChapterWindow ReadWindow(int index, int offset, int matchLength = 0)
     {
         var location = Chapters[index];
         if (isEpub)
@@ -100,6 +114,8 @@ internal sealed class LoadedBook : IDisposable
             start = end;
             end = FindBoundary(location, grid + 2 * TextWindowSize);
         }
+        if (anchor + matchLength > end && end < location.Length)
+            end = FindBoundary(location, grid + 2 * TextWindowSize);
         return new ChapterWindow
         {
             Start = start, End = end,

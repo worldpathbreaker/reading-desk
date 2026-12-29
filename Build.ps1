@@ -38,7 +38,7 @@ $arguments = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/cod
     "/resource:$loader,WebView2Loader.dll", "/resource:$appearance,ReaderAppearance.js",
     (Join-Path $PSScriptRoot 'Reader.cs'), (Join-Path $PSScriptRoot 'Books.cs'),
     (Join-Path $PSScriptRoot 'EpubLayout.cs'), (Join-Path $PSScriptRoot 'ReaderTheme.cs'),
-    (Join-Path $PSScriptRoot 'ReaderSettings.cs'), (Join-Path $PSScriptRoot 'ReaderFonts.cs'), (Join-Path $PSScriptRoot 'ReadingChrome.cs'))
+    (Join-Path $PSScriptRoot 'ReaderSearch.cs'), (Join-Path $PSScriptRoot 'ReaderSettings.cs'), (Join-Path $PSScriptRoot 'ReaderFonts.cs'), (Join-Path $PSScriptRoot 'ReadingChrome.cs'))
 $fontResources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets/fonts') -File |
     Where-Object { $_.Name -match '\.(otf|ttf)\.gz$|-OFL\.txt$' }
 foreach ($fontResource in $fontResources) {
