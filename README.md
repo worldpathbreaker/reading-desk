@@ -66,6 +66,13 @@
 
 截图所用的《西遊記》原文来自 [Project Gutenberg](https://www.gutenberg.org/ebooks/23962)。
 
+### 搜索本地小说
+
+打开 TXT 或 EPUB 后，点击「搜索」或按 `Ctrl+F`。输入关键词后会自动搜索当前书籍，也可以按回车立即搜索。结果按正文顺序排列，每页最多显示 200 处，用列表上方的箭头继续查看。
+
+- 单击结果跳转并高亮正文，按 `F3` / `Shift+F3` 查看下一处 / 上一处。窗口较窄时，选择结果会自动收起搜索面板。
+- 点击「返回原阅读位置」或按 `Alt+←` 返回首次跳转前的位置。按 `Esc` 收起搜索面板。
+
 ### 窗口与外观
 
 点击右上角的「窗口设置」可找到背景透明度、正文颜色和自动隐藏选项。
@@ -105,6 +112,7 @@
 | --- | --- |
 | `Reader.cs` | 主窗口、阅读进度、窗口设置与 WebView2 集成 |
 | `Books.cs`、`EpubLayout.cs` | EPUB、TXT 导入、章节与排版 |
+| `ReaderSearch.cs` | 本地全文搜索、结果翻页与正文定位 |
 | `ReadingChrome.cs`、`ReaderTheme.cs` | 纯正文窗口、拖动手势与界面控件 |
 | `ReaderAppearance.js` | 微信读书网页的阅读样式 |
 | `ReaderFonts.cs`、`assets/fonts/` | 本地字体、内置字体资源与对应许可证 |

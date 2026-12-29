@@ -194,7 +194,7 @@ internal sealed class ReadingBackdrop : Form
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 }
 
-internal sealed class ReaderWindow : Form
+internal sealed partial class ReaderWindow : Form
 {
     private const string WeReadUrl = "https://weread.qq.com/";
     private const int HotkeyId = 1;
@@ -443,7 +443,11 @@ internal sealed class ReaderWindow : Form
     {
         if (activate && localSelected == showLocal) return;
         if (readingOnly) SetReadingOnly(false);
-        if (activate && localSelected) SaveProgress();
+        if (activate && localSelected)
+        {
+            if (searchOpen) SetSearchOpen(false);
+            SaveProgress();
+        }
         localSelected = showLocal;
         online.Visible = !showLocal;
         local.Visible = showLocal;
@@ -554,6 +558,7 @@ internal sealed class ReaderWindow : Form
     private void SetReadingOnly(bool enabled)
     {
         if (enabled == readingOnly || enabled && !CanEnterReadingOnly) return;
+        if (enabled && searchOpen) SetSearchOpen(false);
         if (enabled && contentsOpen) SetContentsOpen(false);
         if (enabled)
             borderlessRestoreBounds = WindowState == FormWindowState.Maximized ? RestoreBounds : (Rectangle?)null;
@@ -1253,7 +1258,8 @@ internal sealed class ReaderWindow : Form
             fontMenu.Show(fontButton, new Point(fontButton.Width, fontButton.Height + 4), ToolStripDropDownDirection.BelowLeft);
         };
         BuildFontMenu();
-        readingTools.Controls.AddRange(new Control[] { contentsButton, fontButton });
+        BuildSearch();
+        readingTools.Controls.AddRange(new Control[] { contentsButton, searchButton, fontButton });
         libraryBar.Controls.AddRange(new Control[] { shelfGroup, readingTools, import });
         libraryBar.Layout += delegate
         {
@@ -1262,23 +1268,25 @@ internal sealed class ReaderWindow : Form
             const int margin = 12;
             const int gap = 8;
             const int shelfInset = 8;
-            const int toolsInset = 10;
+            const int toolsInset = 12;
             const int minimumBookField = 133;
             int actionSpace = width - 2 * (margin + gap) - shelfInset - toolsInset - minimumBookField;
-            contentsButton.GlyphOnly = fontButton.GlyphOnly = import.GlyphOnly = false;
-            if (contentsButton.GetPreferredSize(Size.Empty).Width + fontButton.GetPreferredSize(Size.Empty).Width +
+            contentsButton.GlyphOnly = searchButton.GlyphOnly = fontButton.GlyphOnly = import.GlyphOnly = false;
+            if (contentsButton.GetPreferredSize(Size.Empty).Width + searchButton.GetPreferredSize(Size.Empty).Width + fontButton.GetPreferredSize(Size.Empty).Width +
                 import.GetPreferredSize(Size.Empty).Width > actionSpace)
-                contentsButton.GlyphOnly = fontButton.GlyphOnly = true;
+                contentsButton.GlyphOnly = searchButton.GlyphOnly = fontButton.GlyphOnly = true;
             int directoryWidth = contentsButton.GetPreferredSize(Size.Empty).Width;
+            int searchWidth = searchButton.GetPreferredSize(Size.Empty).Width;
             int fontWidth = fontButton.GetPreferredSize(Size.Empty).Width;
-            if (directoryWidth + fontWidth + import.GetPreferredSize(Size.Empty).Width > actionSpace)
+            if (directoryWidth + searchWidth + fontWidth + import.GetPreferredSize(Size.Empty).Width > actionSpace)
                 import.GlyphOnly = true;
             int importWidth = import.GetPreferredSize(Size.Empty).Width;
             import.SetBounds(width - margin - importWidth, 6, importWidth, height);
-            int toolsWidth = directoryWidth + fontWidth + toolsInset;
+            int toolsWidth = directoryWidth + searchWidth + fontWidth + toolsInset;
             readingTools.SetBounds(import.Left - gap - toolsWidth, 6, toolsWidth, height);
             contentsButton.SetBounds(4, 3, directoryWidth, height - 6);
-            fontButton.SetBounds(contentsButton.Right + 2, 3, fontWidth, height - 6);
+            searchButton.SetBounds(contentsButton.Right + 2, 3, searchWidth, height - 6);
+            fontButton.SetBounds(searchButton.Right + 2, 3, fontWidth, height - 6);
             int shelfWidth = Math.Max(1, Math.Min(340, readingTools.Left - margin - gap));
             shelfGroup.SetBounds(margin, 6, shelfWidth, height);
             shelf.SetBounds(4, 3, Math.Max(1, shelfWidth - shelfInset), height - 6);
@@ -1324,6 +1332,7 @@ internal sealed class ReaderWindow : Form
 
         text.Dock = DockStyle.Fill;
         text.ReadOnly = true;
+        text.HideSelection = false;
         text.DetectUrls = false;
         text.WordWrap = true;
         text.ScrollBars = RichTextBoxScrollBars.Vertical;
@@ -1571,10 +1580,17 @@ internal sealed class ReaderWindow : Form
         bool sidebar = readingArea.ClientSize.Width >= 680;
         contentsPanel.Dock = sidebar ? DockStyle.Left : DockStyle.Fill;
         if (sidebar) contentsPanel.Width = Math.Min(248, readingArea.ClientSize.Width / 3);
-        paper.Visible = !contentsOpen || sidebar;
+        searchPanel.Dock = sidebar ? DockStyle.Left : DockStyle.Fill;
+        if (sidebar) searchPanel.Width = Math.Min(310, Math.Max(248, readingArea.ClientSize.Width / 3));
+        searchPanel.Visible = searchOpen;
+        if (localFooter != null)
+            localFooter.Visible = activeBook != null && !readingOnly &&
+                (!searchOpen || (sidebar && local.ClientSize.Height >= localToolbar.Height + localFooter.Height + 180));
+        paper.Visible = (!contentsOpen && !searchOpen) || sidebar;
         emptyState.Visible = activeBook == null;
         contentsPanel.Visible = contentsOpen;
-        if (contentsOpen && sidebar) paper.BringToFront();
+        if ((contentsOpen || searchOpen) && sidebar) paper.BringToFront();
+        else if (searchOpen) searchPanel.BringToFront();
         else if (contentsOpen) contentsPanel.BringToFront();
         else if (activeBook == null) emptyState.BringToFront();
         UpdatePageControls();
@@ -1583,6 +1599,7 @@ internal sealed class ReaderWindow : Form
 
     private void SetContentsOpen(bool open)
     {
+        if (open && searchOpen) SetSearchOpen(false);
         if (open == contentsOpen) return;
         if (paper.Visible) SaveProgress();
         contentsOpen = open;
@@ -2035,6 +2052,7 @@ internal sealed class ReaderWindow : Form
 
     private void ClearCurrentBook()
     {
+        ForgetBookSearch();
         if (readingOnly) SetReadingOnly(false);
         if (contentsOpen) SetContentsOpen(false);
         activeChapter = -1;
@@ -2100,6 +2118,7 @@ internal sealed class ReaderWindow : Form
     {
         int index = Math.Max(0, Math.Min(book.Chapter, loaded.Chapters.Count - 1));
         ChapterWindow window = loaded.ReadWindow(index, book.Offset);
+        ForgetBookSearch();
         if (loadedBook != null) loadedBook.Dispose();
         activeChapter = -1;
         resizeOffset = null;
@@ -2239,7 +2258,7 @@ internal sealed class ReaderWindow : Form
     {
         bool loaded = activeChapter >= 0;
         var chapters = loadedBook == null ? null : loadedBook.Chapters;
-        contentsButton.Enabled = loaded;
+        contentsButton.Enabled = searchButton.Enabled = loaded;
         if (!loaded || !paper.Visible)
         {
             previous.Enabled = next.Enabled = false;
@@ -2356,6 +2375,17 @@ internal sealed class ReaderWindow : Form
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (localSelected && activeBook != null && !loadingBook && !windowOptions.Visible && !fontMenu.Visible && !shelf.DroppedDown)
+        {
+            if (keyData == (Keys.Control | Keys.F)) { SetSearchOpen(true); return true; }
+            if (keyData == Keys.Escape && searchOpen) { SetSearchOpen(false); return true; }
+            if (keyData == Keys.F3 || keyData == (Keys.Shift | Keys.F3))
+            {
+                StepMatch(keyData == Keys.F3 ? 1 : -1);
+                return true;
+            }
+            if (keyData == (Keys.Alt | Keys.Left) && searchOrigin.HasValue) { ReturnFromSearch(); return true; }
+        }
         if ((keyData == Keys.F9 && (readingOnly || CanEnterReadingOnly) ||
             keyData == Keys.Escape && readingOnly) && !windowOptions.Visible && !fontMenu.Visible && !shelf.DroppedDown)
         {
@@ -2369,7 +2399,7 @@ internal sealed class ReaderWindow : Form
             return true;
         }
         if (localSelected && activeBook != null && paper.Visible && !shelf.Focused && !shelf.DroppedDown &&
-            !contentsTree.ContainsFocus && !windowOptions.Visible &&
+            !contentsTree.ContainsFocus && !searchPanel.ContainsFocus && !windowOptions.Visible &&
             (keyData == Keys.Left || keyData == Keys.Right || keyData == Keys.PageUp || keyData == Keys.PageDown))
         {
             TurnPage(keyData == Keys.Left || keyData == Keys.PageUp ? -1 : 1);
@@ -2380,7 +2410,12 @@ internal sealed class ReaderWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && loadedBook != null) loadedBook.Dispose();
+        if (disposing)
+        {
+            StopSearch();
+            searchDelay.Dispose();
+            if (loadedBook != null) loadedBook.Dispose();
+        }
         base.Dispose(disposing);
     }
 

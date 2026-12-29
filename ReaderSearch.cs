@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
 
 internal struct SearchPosition
 {
@@ -77,5 +81,347 @@ internal sealed class SearchPage
                 }
             }
         }
+    }
+}
+
+internal sealed class SearchResultsList : ListBox
+{
+    internal LoadedBook Book;
+    internal int MatchLength;
+    internal SearchResultsList()
+    {
+        AccessibleName = "全文搜索结果";
+        DrawMode = DrawMode.OwnerDrawFixed;
+        ItemHeight = 58;
+        IntegralHeight = false;
+        BorderStyle = BorderStyle.None;
+        BackColor = ReaderTheme.Surface;
+    }
+
+    protected override void OnDrawItem(DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= Items.Count || Book == null) return;
+        var hit = (SearchHit)Items[e.Index];
+        bool selected = (e.State & DrawItemState.Selected) != 0;
+        var g = e.Graphics;
+        using (var bg = new SolidBrush(selected ? ReaderTheme.AccentSoft : BackColor))
+            g.FillRectangle(bg, e.Bounds);
+        const TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix |
+            TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter;
+        var row = new Rectangle(e.Bounds.Left + 9, e.Bounds.Top + 6, Math.Max(1, e.Bounds.Width - 18), 21);
+        TextRenderer.DrawText(g, Book.Chapters[hit.Position.Chapter].Name, ReaderTheme.Strong, row,
+            selected ? ReaderTheme.AccentHover : ReaderTheme.Ink, flags | TextFormatFlags.EndEllipsis);
+        row.Y += 23;
+        var parts = new[] { hit.Preview.Substring(0, hit.MatchStart),
+            hit.Preview.Substring(hit.MatchStart, MatchLength), hit.Preview.Substring(hit.MatchStart + MatchLength) };
+        for (int i = 0; i < parts.Length && row.Width > 0; i++)
+        {
+            if (parts[i].Length == 0) continue;
+            var font = i == 1 ? ReaderTheme.Strong : ReaderTheme.Interface;
+            int width = TextRenderer.MeasureText(g, parts[i], font, Size.Empty, flags).Width;
+            TextRenderer.DrawText(g, parts[i], font, row, i == 1 ? ReaderTheme.Accent : ReaderTheme.Muted, flags | TextFormatFlags.EndEllipsis);
+            row.X += width;
+            row.Width -= width;
+        }
+        using (var line = new Pen(ReaderTheme.Side))
+            g.DrawLine(line, e.Bounds.Left + 8, e.Bounds.Bottom - 1, e.Bounds.Right - 8, e.Bounds.Bottom - 1);
+    }
+}
+
+internal sealed partial class ReaderWindow
+{
+    private readonly ReaderButton searchButton = new ReaderButton();
+    private readonly Panel searchPanel = new Panel();
+    private readonly TextBox searchInput = new TextBox();
+    private readonly SearchResultsList searchResults = new SearchResultsList();
+    private readonly Label searchStatus = new Label();
+    private readonly ReaderButton searchBack = new ReaderButton();
+    private readonly ReaderButton olderMatches = new ReaderButton();
+    private readonly ReaderButton newerMatches = new ReaderButton();
+    private readonly System.Windows.Forms.Timer searchDelay = new System.Windows.Forms.Timer { Interval = 300 };
+    private readonly List<SearchPosition> pageStarts = new List<SearchPosition>();
+    private CancellationTokenSource searchJob;
+    private SearchPage currentResults;
+    private SearchPosition? searchOrigin;
+    private bool searchOpen;
+
+    private void BuildSearch()
+    {
+        searchButton.Font = ReaderTheme.Interface;
+        ConfigureButton(searchButton, "搜索", ReaderGlyph.Search, ReaderButtonStyle.Plain, ReaderTheme.Side);
+        hints.SetToolTip(searchButton, "搜索本书全文 (Ctrl+F)");
+        searchButton.Click += delegate { SetSearchOpen(!searchOpen); };
+        searchPanel.BackColor = ReaderTheme.Surface;
+        searchPanel.Visible = false;
+        var header = new Panel { Dock = DockStyle.Top, Height = 83, BackColor = searchPanel.BackColor };
+        var box = new ReaderToolbarGroup { BackColor = Color.White };
+        searchInput.BorderStyle = BorderStyle.None;
+        searchInput.BackColor = box.BackColor;
+        searchInput.ForeColor = ReaderTheme.Ink;
+        searchInput.Font = ReaderTheme.Interface;
+        searchInput.AccessibleName = "搜索本书全文";
+        searchInput.MaxLength = 128;
+        var run = new ReaderButton { Glyph = ReaderGlyph.Search, GlyphOnly = true, BackColor = box.BackColor, AccessibleName = "搜索" };
+        run.Click += delegate { StartNewSearch(); };
+        hints.SetToolTip(run, "搜索本书全文 (Enter)");
+        var erase = new ReaderButton { Glyph = ReaderGlyph.Close, GlyphOnly = true, BackColor = box.BackColor,
+            Visible = false, AccessibleName = "清空关键词" };
+        hints.SetToolTip(erase, "清空关键词并停止搜索");
+        erase.Click += delegate { searchInput.Clear(); searchInput.Focus(); };
+        box.Controls.AddRange(new Control[] { run, searchInput, erase });
+        var close = new ReaderButton { Text = "收起", Font = ReaderTheme.Interface, BackColor = header.BackColor, AccessibleName = "收起搜索面板" };
+        close.Click += delegate { SetSearchOpen(false); };
+        hints.SetToolTip(close, "关闭搜索 (Esc)");
+        searchStatus.TextAlign = ContentAlignment.MiddleLeft;
+        searchStatus.ForeColor = ReaderTheme.Muted;
+        searchStatus.AutoEllipsis = true;
+        searchStatus.Text = "输入关键词，搜索本书全文";
+        olderMatches.Glyph = ReaderGlyph.Previous;
+        newerMatches.Glyph = ReaderGlyph.Next;
+        foreach (var button in new[] { olderMatches, newerMatches })
+        {
+            button.BackColor = header.BackColor;
+            button.GlyphOnly = true;
+            button.Enabled = false;
+            button.AccessibleName = button == olderMatches ? "上一页搜索结果" : "下一页搜索结果";
+            hints.SetToolTip(button, button.AccessibleName);
+        }
+        olderMatches.Click += delegate { ChangeSearchPage(-1, false); };
+        newerMatches.Click += delegate { ChangeSearchPage(1, false); };
+        var compactBack = new ReaderButton { Glyph = ReaderGlyph.Back, GlyphOnly = true, BackColor = header.BackColor,
+            AccessibleName = "返回原阅读位置", Enabled = false };
+        hints.SetToolTip(compactBack, "返回原阅读位置 (Alt+←)");
+        compactBack.Click += delegate { ReturnFromSearch(); };
+        searchBack.EnabledChanged += delegate { compactBack.Enabled = searchBack.Enabled; };
+        header.Controls.AddRange(new Control[] { box, close, compactBack, searchStatus, olderMatches, newerMatches });
+        header.Layout += delegate
+        {
+            int width = header.ClientSize.Width;
+            bool compact = header.Height < 80;
+            int top = compact ? 4 : 9;
+            int row = compact ? 40 : 47;
+            box.SetBounds(9, top, Math.Max(1, width - 64), 34);
+            run.SetBounds(1, 1, 32, 32);
+            erase.SetBounds(box.Width - 31, 3, 28, 28);
+            searchInput.SetBounds(35, (34 - searchInput.PreferredHeight) / 2, Math.Max(1, box.Width - 68), searchInput.PreferredHeight);
+            close.SetBounds(width - 51, top + 1, 46, 32);
+            compactBack.SetBounds(6, row, 30, 30);
+            compactBack.Visible = compact;
+            int start = compact ? 39 : 10;
+            searchStatus.SetBounds(start, row, Math.Max(1, width - start - 72), 30);
+            olderMatches.SetBounds(width - 70, row, 30, 30);
+            newerMatches.SetBounds(width - 39, row, 30, 30);
+        };
+        searchBack.Dock = DockStyle.Bottom;
+        ConfigureButton(searchBack, "返回原阅读位置", ReaderGlyph.Back, ReaderButtonStyle.Outline, searchPanel.BackColor);
+        searchBack.Enabled = false;
+        searchBack.Click += delegate { ReturnFromSearch(); };
+        hints.SetToolTip(searchBack, "返回原阅读位置 (Alt+←)");
+        searchResults.Dock = DockStyle.Fill;
+        searchResults.MouseClick += delegate(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) JumpToMatch(searchResults.IndexFromPoint(e.Location));
+        };
+        searchResults.KeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; JumpToMatch(searchResults.SelectedIndex); }
+        };
+        searchPanel.Controls.AddRange(new Control[] { searchResults, searchBack, header });
+        searchPanel.Resize += delegate
+        {
+            bool compact = searchPanel.Height < 180;
+            header.Height = compact ? 74 : 83;
+            searchBack.Visible = !compact;
+        };
+        readingArea.Controls.Add(searchPanel);
+        searchDelay.Tick += delegate { StartNewSearch(); };
+        searchInput.TextChanged += delegate
+        {
+            StopSearch();
+            ResetMatches();
+            pageStarts.Clear();
+            erase.Visible = searchInput.TextLength > 0;
+            if (searchInput.Text.Trim().Length > 0) searchDelay.Start();
+        };
+        searchInput.KeyDown += delegate(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                if (searchResults.Items.Count > 0) JumpToMatch(0);
+                else StartNewSearch();
+            }
+            else if (e.KeyCode == Keys.Down && searchResults.Items.Count > 0)
+            {
+                e.SuppressKeyPress = true;
+                searchResults.Focus();
+                searchResults.SelectedIndex = 0;
+            }
+        };
+    }
+
+    private void SetSearchOpen(bool open)
+    {
+        if (open && activeBook == null) return;
+        if (open && readingOnly) SetReadingOnly(false);
+        if (open && contentsOpen) SetContentsOpen(false);
+        if (searchOpen != open)
+        {
+            if (paper.Visible) SaveProgress();
+            int offset = activeBook == null ? 0 : activeBook.Offset;
+            searchOpen = open;
+            searchButton.ReaderStyle = open ? ReaderButtonStyle.HeaderSelected : ReaderButtonStyle.Plain;
+            LayoutContents();
+            if (paper.Visible && activeBook != null) ScrollToOffset(offset);
+        }
+        if (open) { searchInput.Focus(); searchInput.SelectAll(); }
+        else if (activeBook != null) FocusLocalReading();
+    }
+
+    private void StopSearch()
+    {
+        searchDelay.Stop();
+        if (searchJob != null) { searchJob.Cancel(); searchJob = null; }
+    }
+
+    private void ResetMatches()
+    {
+        currentResults = null;
+        hints.SetToolTip(searchStatus, null);
+        searchResults.Items.Clear();
+        searchResults.Book = null;
+        olderMatches.Enabled = newerMatches.Enabled = false;
+        searchStatus.Text = "输入关键词，搜索本书全文";
+    }
+
+    private void StartNewSearch()
+    {
+        StopSearch();
+        pageStarts.Clear();
+        if (searchInput.Text.Trim().Length == 0) { searchInput.Focus(); return; }
+        pageStarts.Add(new SearchPosition(0, 0));
+        LoadSearchPage(0);
+    }
+
+    private void ChangeSearchPage(int direction, bool jump)
+    {
+        if (currentResults == null || searchJob != null) return;
+        if (direction > 0 && currentResults.Next.HasValue) pageStarts.Add(currentResults.Next.Value);
+        else if (direction < 0 && pageStarts.Count > 1) pageStarts.RemoveAt(pageStarts.Count - 1);
+        else return;
+        LoadSearchPage(jump ? direction : 0);
+    }
+
+    private async void LoadSearchPage(int jump)
+    {
+        ResetMatches();
+        string query = searchInput.Text.Trim();
+        if (loadedBook == null || query.Length == 0) return;
+        var start = pageStarts[pageStarts.Count - 1];
+        var book = loadedBook;
+        searchResults.Book = book;
+        searchResults.MatchLength = query.Length;
+        searchStatus.Text = "正在搜索全文…";
+        var page = new SearchPage(query, start);
+        using (var job = new CancellationTokenSource())
+        {
+            searchJob = job;
+            var progress = new Progress<SearchHit[]>(batch =>
+            {
+                if (job != searchJob || IsDisposed) return;
+                searchResults.Items.AddRange(batch);
+                searchStatus.Text = "搜索中 · 已找到 " + searchResults.Items.Count + " 处";
+            });
+            try
+            {
+                using (var stream = book.OpenSearchStream())
+                    await Task.Run(() => page.Scan(stream, book.Chapters, job.Token, progress), job.Token);
+                if (job != searchJob || IsDisposed) return;
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception error)
+            {
+                if (job != searchJob || IsDisposed) return;
+                ResetMatches();
+                searchStatus.Text = "搜索失败，按回车重试";
+                hints.SetToolTip(searchStatus, error.Message);
+                return;
+            }
+            finally { if (searchJob == job) searchJob = null; }
+        }
+        currentResults = page;
+        int shown = searchResults.Items.Count;
+        if (shown < page.Hits.Count) searchResults.Items.AddRange(page.Hits.Skip(shown).ToArray());
+        olderMatches.Enabled = pageStarts.Count > 1;
+        newerMatches.Enabled = page.Next.HasValue;
+        int first = (pageStarts.Count - 1) * SearchPage.Limit;
+        int last = first + page.Hits.Count;
+        searchStatus.Text = last == 0 ? "没有找到匹配内容" :
+            page.Next.HasValue ? "第 " + (first + 1) + "–" + last + " 处 · 还有更多" : "共找到 " + last + " 处";
+        if (jump != 0 && localSelected && !loadingBook) JumpToMatch(jump > 0 ? 0 : page.Hits.Count - 1);
+    }
+
+    private void StepMatch(int step)
+    {
+        int count = searchResults.Items.Count;
+        if (count == 0) { SetSearchOpen(true); return; }
+        int index = searchResults.SelectedIndex;
+        int nextIndex = index < 0 ? (step > 0 ? 0 : count - 1) : index + step;
+        if (nextIndex >= 0 && nextIndex < count) JumpToMatch(nextIndex);
+        else if (step > 0 ? newerMatches.Enabled : olderMatches.Enabled) ChangeSearchPage(step, true);
+        else if (searchJob == null && pageStarts.Count == 1 && !newerMatches.Enabled) JumpToMatch(step > 0 ? 0 : count - 1);
+    }
+
+    private void JumpToMatch(int index)
+    {
+        if (index < 0 || index >= searchResults.Items.Count || loadedBook != searchResults.Book) return;
+        var hit = (SearchHit)searchResults.Items[index];
+        searchResults.SelectedIndex = index;
+        if (!searchOrigin.HasValue)
+        {
+            searchOrigin = new SearchPosition(activeChapter, paper.Visible ? CurrentOffset() : activeBook.Offset);
+            searchBack.Enabled = true;
+        }
+        if (searchOpen && !paper.Visible) SetSearchOpen(false);
+        if (contentsOpen) SetContentsOpen(false);
+        int length = searchResults.MatchLength;
+        var pos = hit.Position;
+        try
+        {
+            if (activeChapter != pos.Chapter || pos.Offset < chapterWindowStart ||
+                (chapterWindowEnd > 0 && pos.Offset + length > chapterWindowEnd))
+                RenderChapter(pos.Chapter, pos.Offset, loadedBook.ReadWindow(pos.Chapter, pos.Offset, length), false);
+            ScrollToOffset(pos.Offset);
+            text.Select(pos.Offset - chapterWindowStart, length);
+            if (!searchOpen) FocusLocalReading();
+            UpdatePageControls();
+            SaveQuietly();
+        }
+        catch (IOException error) { MessageBox.Show(this, error.Message, "无法打开搜索结果"); }
+    }
+
+    private void ReturnFromSearch()
+    {
+        if (!searchOrigin.HasValue) return;
+        var origin = searchOrigin.Value;
+        if (searchOpen) SetSearchOpen(false);
+        if (contentsOpen) SetContentsOpen(false);
+        ShowChapter(origin.Chapter, origin.Offset);
+        searchOrigin = null;
+        searchBack.Enabled = false;
+        SaveQuietly();
+    }
+
+    private void ForgetBookSearch()
+    {
+        StopSearch();
+        searchInput.Clear();
+        searchInput.ClearUndo();
+        ResetMatches();
+        pageStarts.Clear();
+        pageStarts.TrimExcess();
+        searchOrigin = null;
+        searchBack.Enabled = false;
+        if (searchOpen) SetSearchOpen(false);
     }
 }
