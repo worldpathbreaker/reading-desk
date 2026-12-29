@@ -34,6 +34,11 @@ internal sealed class SearchPage
 
     internal SearchPage(string query, SearchPosition start) { Query = query; Start = start; }
 
+    internal long EstimatedBytes
+    {
+        get { return 128L + Query.Length * 2 + Hits.Capacity * 8 + Hits.Sum(h => 64L + h.Preview.Length * 2); }
+    }
+
     internal void Scan(Stream stream, IList<ChapterLocation> chapters, CancellationToken token, IProgress<SearchHit[]> progress)
     {
         const int block = 32768, before = 6, after = 32;
@@ -139,6 +144,7 @@ internal sealed partial class ReaderWindow
     private readonly ReaderButton olderMatches = new ReaderButton();
     private readonly ReaderButton newerMatches = new ReaderButton();
     private readonly System.Windows.Forms.Timer searchDelay = new System.Windows.Forms.Timer { Interval = 300 };
+    private readonly List<SearchPage> searchCache = new List<SearchPage>();
     private readonly List<SearchPosition> pageStarts = new List<SearchPosition>();
     private CancellationTokenSource searchJob;
     private SearchPage currentResults;
@@ -318,37 +324,44 @@ internal sealed partial class ReaderWindow
         string query = searchInput.Text.Trim();
         if (loadedBook == null || query.Length == 0) return;
         var start = pageStarts[pageStarts.Count - 1];
+        var page = searchCache.Find(p => p.Query == query && p.Start.Chapter == start.Chapter && p.Start.Offset == start.Offset);
         var book = loadedBook;
         searchResults.Book = book;
         searchResults.MatchLength = query.Length;
-        searchStatus.Text = "正在搜索全文…";
-        var page = new SearchPage(query, start);
-        using (var job = new CancellationTokenSource())
+        if (page == null)
         {
-            searchJob = job;
-            var progress = new Progress<SearchHit[]>(batch =>
+            searchStatus.Text = "正在搜索全文…";
+            page = new SearchPage(query, start);
+            using (var job = new CancellationTokenSource())
             {
-                if (job != searchJob || IsDisposed) return;
-                searchResults.Items.AddRange(batch);
-                searchStatus.Text = "搜索中 · 已找到 " + searchResults.Items.Count + " 处";
-            });
-            try
-            {
-                using (var stream = book.OpenSearchStream())
-                    await Task.Run(() => page.Scan(stream, book.Chapters, job.Token, progress), job.Token);
-                if (job != searchJob || IsDisposed) return;
+                searchJob = job;
+                var progress = new Progress<SearchHit[]>(batch =>
+                {
+                    if (job != searchJob || IsDisposed) return;
+                    searchResults.Items.AddRange(batch);
+                    searchStatus.Text = "搜索中 · 已找到 " + searchResults.Items.Count + " 处";
+                });
+                try
+                {
+                    using (var stream = book.OpenSearchStream())
+                        await Task.Run(() => page.Scan(stream, book.Chapters, job.Token, progress), job.Token);
+                    if (job != searchJob || IsDisposed) return;
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception error)
+                {
+                    if (job != searchJob || IsDisposed) return;
+                    ResetMatches();
+                    searchStatus.Text = "搜索失败，按回车重试";
+                    hints.SetToolTip(searchStatus, error.Message);
+                    return;
+                }
+                finally { if (searchJob == job) searchJob = null; }
             }
-            catch (OperationCanceledException) { return; }
-            catch (Exception error)
-            {
-                if (job != searchJob || IsDisposed) return;
-                ResetMatches();
-                searchStatus.Text = "搜索失败，按回车重试";
-                hints.SetToolTip(searchStatus, error.Message);
-                return;
-            }
-            finally { if (searchJob == job) searchJob = null; }
         }
+        searchCache.Remove(page);
+        searchCache.Insert(0, page);
+        if (searchCache.Count > 8) searchCache.RemoveAt(8);
         currentResults = page;
         int shown = searchResults.Items.Count;
         if (shown < page.Hits.Count) searchResults.Items.AddRange(page.Hits.Skip(shown).ToArray());
@@ -412,16 +425,84 @@ internal sealed partial class ReaderWindow
         SaveQuietly();
     }
 
-    private void ForgetBookSearch()
+    private long CacheBytes()
     {
+        long bytes = searchCache.Sum(p => p.EstimatedBytes) + 8L * pageStarts.Capacity + 2L * searchInput.TextLength;
+        if (currentResults == null)
+            foreach (SearchHit hit in searchResults.Items) bytes += 72L + 2L * hit.Preview.Length;
+        return bytes;
+    }
+
+    private static string DataSize(long bytes)
+    {
+        if (bytes < 1024) return bytes + " B";
+        return bytes < 1048576 ? (bytes / 1024.0).ToString("0.0") + " KB" : (bytes / 1048576.0).ToString("0.0") + " MB";
+    }
+
+    private void ClearSearchCache()
+    {
+        // Deliberately leave the loaded book, current viewport and return bookmark alone.
         StopSearch();
         searchInput.Clear();
         searchInput.ClearUndo();
         ResetMatches();
         pageStarts.Clear();
         pageStarts.TrimExcess();
+        searchCache.Clear();
+    }
+
+    private void ForgetBookSearch()
+    {
+        ClearSearchCache();
         searchOrigin = null;
         searchBack.Enabled = false;
         if (searchOpen) SetSearchOpen(false);
+    }
+
+    private void ConfirmClearSearch()
+    {
+        using (var dialog = new Form
+        {
+            Text = "本地小说 · 搜索缓存", ClientSize = new Size(420, 270),
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
+            Font = ReaderTheme.Interface, BackColor = ReaderTheme.Paper, ForeColor = ReaderTheme.Ink,
+            MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, ShowIcon = false
+        })
+        using (var refresh = new System.Windows.Forms.Timer { Interval = 500 })
+        {
+            var usage = new Label { Bounds = new Rectangle(21, 16, 380, 33), Font = ReaderTheme.Display };
+            var total = new Label { Bounds = new Rectangle(22, 51, 380, 32), ForeColor = ReaderTheme.Muted };
+            var what = new Label { Bounds = new Rectangle(22, 92, 375, 52),
+                Text = "停止搜索，清空本书的搜索词、匹配位置和结果摘要。\n仅缓存最近 8 页结果，切换书籍或退出时自动清空。" };
+            var keep = new Label { Bounds = new Rectangle(22, 146, 375, 59), ForeColor = ReaderTheme.AccentHover,
+                Text = "保留所有书籍、书架、阅读进度、当前页面和返回位置。\n不会更改偏好设置或微信读书登录状态。" };
+            var cancel = new ReaderButton { Text = "取消", DialogResult = DialogResult.Cancel,
+                ReaderStyle = ReaderButtonStyle.Outline, BackColor = dialog.BackColor, Bounds = new Rectangle(194, 216, 86, 35) };
+            var clear = new ReaderButton { Text = "确认清除", ReaderStyle = ReaderButtonStyle.Accent,
+                BackColor = dialog.BackColor, Bounds = new Rectangle(290, 216, 108, 35) };
+            dialog.Controls.AddRange(new Control[] { usage, total, what, keep, cancel, clear });
+            dialog.CancelButton = cancel;
+            dialog.Shown += delegate { cancel.Focus(); };
+            Action update = delegate
+            {
+                long bytes = CacheBytes();
+                usage.Text = "搜索缓存  " + (bytes == 0 ? "0 B" : "约 " + DataSize(bytes));
+                total.Text = "阅读器进程内存 " + DataSize(Environment.WorkingSet) + "  ·  仅清除搜索缓存";
+                clear.Enabled = bytes > 0 || searchJob != null;
+                if (!clear.Enabled) cancel.Text = "关闭";
+            };
+            clear.Click += delegate
+            {
+                ClearSearchCache();
+                update();
+                what.Text = "搜索缓存已清除。可以继续阅读或重新搜索。";
+                cancel.Focus();
+            };
+            refresh.Tick += delegate { update(); };
+            update();
+            refresh.Start();
+            dialog.ShowDialog(this);
+        }
     }
 }

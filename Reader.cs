@@ -668,6 +668,7 @@ internal sealed partial class ReaderWindow : Form
             panel.AutoHide.FinishAnimation();
             panel.FocusMode.Enabled = CanEnterReadingOnly;
             panel.Proxy.Detail = ReaderProxyDialog.ModeName(state.ProxyMode);
+            panel.Cache.Detail = DataSize(CacheBytes());
         };
         panel.FocusMode.Click += delegate { windowOptions.Close(); SetReadingOnly(true); };
         panel.AutoHide.CheckedChanged += delegate
@@ -720,6 +721,7 @@ internal sealed partial class ReaderWindow : Form
             ApplyInk();
             ScheduleSettingsSave();
         };
+        panel.Cache.Click += delegate { windowOptions.Close(); ConfirmClearSearch(); };
         panel.Proxy.Click += delegate { windowOptions.Close(); ConfigureProxy(); };
     }
 

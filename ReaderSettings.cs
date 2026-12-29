@@ -9,6 +9,7 @@ internal sealed class ReaderSettings : Panel
     internal readonly SettingsRow FocusMode = new SettingsRow("纯正文模式", ReaderGlyph.Eye, 0);
     internal readonly SettingsRow AutoHide = new SettingsRow("鼠标移出隐藏，移回显示", ReaderGlyph.Pointer, 40);
     internal readonly SettingsRow Proxy = new SettingsRow("网络代理", ReaderGlyph.Network, 304);
+    internal readonly SettingsRow Cache = new SettingsRow("清除搜索缓存", ReaderGlyph.Cache, 344);
     internal readonly PercentSlider OpacitySlider;
     internal readonly PercentSlider DepthSlider;
     internal readonly ReaderButton ResetInk;
@@ -19,7 +20,7 @@ internal sealed class ReaderSettings : Panel
     internal ReaderSettings(ReaderState state)
     {
         DoubleBuffered = true;
-        Size = new Size(294, 344);
+        Size = new Size(294, 384);
         BackColor = ReaderTheme.Paper;
         ForeColor = ReaderTheme.Ink;
         Font = ReaderTheme.Interface;
@@ -46,6 +47,7 @@ internal sealed class ReaderSettings : Panel
         }
         Controls.Add(DepthSlider);
         Controls.Add(Proxy);
+        Controls.Add(Cache);
         RefreshInk(state);
     }
 
@@ -155,7 +157,7 @@ internal sealed class SettingsRow : CheckBox
                 g.FillPath(fill, shape);
             g.FillEllipse(Brushes.White, Width - 45.5f + progress * 16, 12.5f, 15, 15);
         }
-        else if (glyph == ReaderGlyph.Network)
+        else if (glyph == ReaderGlyph.Network || glyph == ReaderGlyph.Cache)
         {
             TextRenderer.DrawText(g, Detail ?? "", Font, new Rectangle(120, 0, Width - 152, Height), ReaderTheme.Muted, flags | TextFormatFlags.Right);
             ReaderTheme.DrawGlyph(g, ReaderGlyph.Next, new Rectangle(Width - 25, 13, 14, 14), ReaderTheme.Muted);

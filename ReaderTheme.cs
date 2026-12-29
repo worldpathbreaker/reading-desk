@@ -5,7 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
 
-internal enum ReaderGlyph { None, Book, Shelf, Pin, Settings, Home, Back, Refresh, Plus, Contents, Previous, Next, Type, Eye, Down, Check, Pointer, Network, Minimize, Search, Close }
+internal enum ReaderGlyph { None, Book, Shelf, Pin, Settings, Home, Back, Refresh, Plus, Contents, Previous, Next, Type, Eye, Down, Check, Pointer, Network, Minimize, Search, Close, Cache }
 internal enum ReaderButtonStyle { Plain, Outline, Accent, Header, HeaderSelected, Danger }
 
 internal static class ReaderTheme
@@ -99,6 +99,13 @@ internal static class ReaderTheme
                 case ReaderGlyph.Close:
                     graphics.DrawLine(pen, 5, 5, 15, 15);
                     graphics.DrawLine(pen, 5, 15, 15, 5);
+                    break;
+                case ReaderGlyph.Cache:
+                    graphics.DrawEllipse(pen, 3, 3, 14, 5);
+                    graphics.DrawLine(pen, 3, 5, 3, 15);
+                    graphics.DrawLine(pen, 17, 5, 17, 15);
+                    graphics.DrawArc(pen, 3, 8, 14, 5, 0, 180);
+                    graphics.DrawArc(pen, 3, 12, 14, 5, 0, 180);
                     break;
                 case ReaderGlyph.Minimize:
                     graphics.DrawLine(pen, 3, 10, 17, 10);
